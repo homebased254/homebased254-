@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   ShieldCheck,
   Lock,
@@ -10,7 +10,7 @@ import {
   UserCheck
 } from 'lucide-react';
 import { SessionPass, BUSINESS_NAME, OFFICE_PHONE_DISPLAY } from '../types';
-import { createAdminSession, verifyAdminPassword } from '../utils/session';
+import { authenticateAdminWithServer, createAdminSession, verifyAdminPassword } from '../utils/session';
 
 interface AdminLoginModalProps {
   isOpen: boolean;
@@ -30,20 +30,43 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   const [errorMessage, setErrorMessage] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
+  const loginInFlightRef = useRef(false);
 
   if (!isOpen) return null;
 
-  const triggerSuccessfulLogin = () => {
-    setIsSuccess(true);
-    setIsSubmitting(false);
-    setTimeout(() => {
-      const session = createAdminSession(adminName);
-      onAdminLoginSuccess(session);
-      onClose();
-      setPassword('');
-      setErrorMessage('');
-      setIsSuccess(false);
-    }, 400);
+  const triggerSuccessfulLogin = async (pwd: string) => {
+    if (loginInFlightRef.current) return;
+    loginInFlightRef.current = true;
+    setIsSubmitting(true);
+    setErrorMessage('');
+
+    try {
+      const authRes = await authenticateAdminWithServer(pwd, adminName);
+      if (!authRes.success || !authRes.token) {
+        loginInFlightRef.current = false;
+        setIsSubmitting(false);
+        setErrorMessage(authRes.error || 'Access Denied: Incorrect administrator password.');
+        return;
+      }
+
+      setIsSuccess(true);
+      setIsSubmitting(false);
+      const token = authRes.token;
+      const resolvedName = authRes.name || adminName;
+      setTimeout(() => {
+        const session = createAdminSession(resolvedName, token);
+        onAdminLoginSuccess(session);
+        onClose();
+        setPassword('');
+        setErrorMessage('');
+        setIsSuccess(false);
+        loginInFlightRef.current = false;
+      }, 350);
+    } catch {
+      loginInFlightRef.current = false;
+      setIsSubmitting(false);
+      setErrorMessage('Unable to reach server for administrator authentication.');
+    }
   };
 
   const handlePasswordChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -52,12 +75,12 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     if (errorMessage) setErrorMessage('');
 
     // Auto-open once the correct admin password is typed
-    if (verifyAdminPassword(val)) {
-      triggerSuccessfulLogin();
+    if (verifyAdminPassword(val) && !loginInFlightRef.current) {
+      triggerSuccessfulLogin(val);
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
 
@@ -66,16 +89,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
       return;
     }
 
-    setIsSubmitting(true);
-
-    setTimeout(() => {
-      if (verifyAdminPassword(password)) {
-        triggerSuccessfulLogin();
-      } else {
-        setIsSubmitting(false);
-        setErrorMessage('Access Denied: Incorrect administrator password.');
-      }
-    }, 250);
+    await triggerSuccessfulLogin(password);
   };
 
   return (

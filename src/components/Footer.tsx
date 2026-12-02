@@ -1,24 +1,15 @@
 import React from 'react';
-import { Wrench, Phone, MapPin, Mail, ShieldCheck, Clock, MessageSquare, Smartphone, Lock, CreditCard, UserCheck, Sparkles, ArrowRight } from 'lucide-react';
+import { Wrench, Phone, MapPin, ShieldCheck, MessageSquare, Lock } from 'lucide-react';
 import { PASS_PRICE_KSH, DEFAULT_TECHNICIAN_REG_PRICE_KSH } from '../utils/session';
-import { BUSINESS_NAME, OFFICE_PHONE, OFFICE_PHONE_DISPLAY, SessionPass, UserRole } from '../types';
+import { OFFICE_PHONE, OFFICE_PHONE_DISPLAY } from '../types';
 
 interface FooterProps {
-  session: SessionPass | null;
-  onLoginCustomer: () => void;
-  onLoginTechnician: () => void;
-  onProceedToPortal: (role: UserRole) => void;
   onOpenAdminLogin?: () => void;
 }
 
 export const Footer: React.FC<FooterProps> = ({
-  session,
-  onLoginCustomer,
-  onLoginTechnician,
-  onProceedToPortal,
   onOpenAdminLogin
 }) => {
-  const isLoggedIn = session && session.active;
 
   return (
     <footer className="bg-slate-950 text-slate-300 border-t border-slate-800 font-sans">
@@ -90,47 +81,15 @@ export const Footer: React.FC<FooterProps> = ({
             </ul>
           </div>
 
-          {/* Quick Access */}
+          {/* Pass Info Summary */}
           <div className="space-y-3">
             <h4 className="text-xs font-bold text-white uppercase tracking-wider">
-              Access &amp; Security
+              Pass &amp; Warranty Info
             </h4>
             <div className="space-y-2 text-xs">
-              {isLoggedIn && (session.role === 'customer' || session.role === 'technician') ? (
-                <div className="p-3 bg-slate-900 rounded-xl border border-slate-800 space-y-2">
-                  <div className="text-[11px] text-emerald-400 font-bold uppercase flex items-center gap-1">
-                    <UserCheck className="w-3.5 h-3.5" />
-                    <span>Logged in as {session.role}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onProceedToPortal(session.role)}
-                    className="w-full py-2 px-3 bg-gradient-to-r from-orange-500 to-sky-600 text-white font-bold rounded-lg text-xs cursor-pointer text-center"
-                  >
-                    Proceed to {session.role === 'customer' ? 'Repair Manifest' : 'Jobs Board'}
-                  </button>
-                </div>
-              ) : !isLoggedIn ? (
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={onLoginCustomer}
-                    className="w-full py-2.5 px-4 text-xs font-black uppercase tracking-wider text-white rounded-xl shadow-lg transition-all transform hover:scale-[1.02] active:scale-[0.98] cursor-pointer flex items-center justify-center gap-2 border border-orange-200/50"
-                    style={{
-                      backgroundColor: '#FF6F3C',
-                      boxShadow: '0 4px 15px rgba(255, 111, 60, 0.4)'
-                    }}
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-amber-200 fill-amber-200" />
-                    <span className="font-black">LOG IN TO GET STARTED</span>
-                    <ArrowRight className="w-3.5 h-3.5 text-white" />
-                  </button>
-                </div>
-              ) : null}
-
-              <div className="pt-2 text-[11px] text-slate-400 space-y-1">
-                <div>Customer Access Pass: <strong className="text-white">Ksh. {PASS_PRICE_KSH} (12h)</strong></div>
-                <div>Technician Log In: <strong className="text-white">Ksh. {PASS_PRICE_KSH} (12h)</strong> + Ksh. {DEFAULT_TECHNICIAN_REG_PRICE_KSH}/mo Membership</div>
+              <div className="text-[11px] text-slate-400 space-y-1.5">
+                <div>Customer Access Pass: <strong className="text-white">Ksh. {PASS_PRICE_KSH} (24h)</strong></div>
+                <div>Technician Membership: <strong className="text-white">Ksh. {DEFAULT_TECHNICIAN_REG_PRICE_KSH} (when paid mode active)</strong></div>
                 <div>Workmanship Warranty: <strong className="text-emerald-400">30-Day Official Guarantee</strong></div>
               </div>
             </div>

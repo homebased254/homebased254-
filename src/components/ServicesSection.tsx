@@ -1,14 +1,8 @@
 import React from 'react';
-import { ThermometerSnowflake, Tv, Flame, RefreshCw, Wind, Check, ArrowRight, Shield, Zap } from 'lucide-react';
+import { Check, Shield } from 'lucide-react';
 import { OFFICE_PHONE_DISPLAY } from '../types';
 
-interface ServicesSectionProps {
-  onSelectServiceForRepair: (category: string) => void;
-}
-
-export const ServicesSection: React.FC<ServicesSectionProps> = ({
-  onSelectServiceForRepair
-}) => {
+export const ServicesSection: React.FC = () => {
   const repairCategories = [
     {
       id: 'refrigeration',
@@ -152,7 +146,7 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
                     {cat.description}
                   </p>
 
-                  <ul className="space-y-2 text-xs text-slate-700 mb-6">
+                  <ul className="space-y-2 text-xs text-slate-700">
                     {cat.features.map((feat, idx) => (
                       <li key={idx} className="flex items-start gap-2">
                         <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
@@ -161,15 +155,6 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
                     ))}
                   </ul>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() => onSelectServiceForRepair(cat.id === 'tv' || cat.id === 'cooker' || cat.id === 'washing-machine' ? 'appliances' : 'refrigeration')}
-                  className="w-full py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-900 font-bold text-xs rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer group-hover:bg-orange-600 group-hover:text-white"
-                >
-                  <span>Mark {cat.title.split(' ')[0]} for Repair</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
               </div>
             </div>
           ))}
@@ -205,7 +190,7 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
                   Highly qualified domestic &amp; commercial wiring, fixing nuisance breaker tripping, burnt isolator switches, house wiring installations, and dedicated appliance cables.
                 </p>
 
-                <ul className="space-y-2 text-xs text-slate-700 mb-6">
+                <ul className="space-y-2 text-xs text-slate-700">
                   <li className="flex items-start gap-2">
                     <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                     <span>Distribution Board (DB) &amp; tripping MCB/RCD breaker diagnostics</span>
@@ -220,15 +205,6 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
                   </li>
                 </ul>
               </div>
-
-              <button
-                type="button"
-                onClick={() => onSelectServiceForRepair('electrical')}
-                className="w-full py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-900 font-bold text-xs rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer group-hover:bg-purple-600 group-hover:text-white"
-              >
-                <span>Mark Electrical Wiring for Repair</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
             </div>
           </div>
         </div>
@@ -264,9 +240,9 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
 
             <div className="lg:col-span-4 bg-white/10 backdrop-blur-md rounded-xl p-5 border border-white/10 text-center space-y-2">
               <div className="text-3xl font-extrabold text-blue-400 font-mono">Pay Ksh. 50 ($0.40)</div>
-              <div className="text-xs font-semibold uppercase tracking-wider text-slate-200">Pesapal (M-Pesa &amp; Cards) Instant Pay</div>
+              <div className="text-xs font-semibold uppercase tracking-wider text-slate-200">ZetuPay M-Pesa STK Push</div>
               <p className="text-xs text-slate-300">
-                Transparent access model. Pay Ksh. 50 ($0.40 USD) login pass (active 24 hours) or settle repair invoice with 30-day warranty via Pesapal (M-Pesa, Airtel Money, Visa / Mastercard).
+                Transparent access model. Pay Ksh. 50 ($0.40 USD) login pass (active 24 hours) or settle repair invoice with 30-day warranty via ZetuPay M-Pesa STK Push.
               </p>
               <div className="text-[11px] text-emerald-400 font-mono pt-1">
                 Office: {OFFICE_PHONE_DISPLAY}

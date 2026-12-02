@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ShieldCheck,
   Wrench,
@@ -39,7 +39,16 @@ import {
   Receipt,
   Inbox,
   BellRing,
-  Sparkles
+  Sparkles,
+  AlertTriangle,
+  Edit3,
+  Download,
+  History,
+  Share2,
+  Loader2,
+  ClipboardList,
+  BookUser,
+  ClipboardPaste
 } from 'lucide-react';
 import {
   Booking,
@@ -52,11 +61,17 @@ import {
   AdminMessage,
   SmsLogEntry,
   PayoutLedgerEntry,
+  OfflineReceiptRecord,
+  PriceAdjustmentRecord,
+  AdminAuditLogEntry,
+  ZetuPayPaymentHistoryEntry,
+  UnifiedReceiptData,
   BUSINESS_NAME,
   OFFICE_PHONE,
   OFFICE_PHONE_DISPLAY,
   OPERATING_LOCATIONS,
-  ADMIN_PASSWORD
+  ADMIN_PASSWORD,
+  RECEIPT_THANK_YOU_STATEMENT
 } from '../types';
 import {
   getStoredBookings,
@@ -96,18 +111,42 @@ import {
   renewTechnicianPass,
   dispatchJobToServer,
   fetchCloudStatus,
-  approveTechnicianOnServer
+  approveTechnicianOnServer,
+  toggleFreeTechnicianRegistrationOnServer,
+  isFreeTechnicianRegEnabled,
+  resetSystemTestDataOnServer,
+  authenticateAdminWithServer,
+  createAdminSession,
+  adjustBookingPriceOnServer,
+  sendSupplementalStkOnServer,
+  createOfflineReceiptOnServer,
+  sendOfflineReceiptStkOnServer,
+  fetchAdminReceiptsOverviewOnServer,
+  sendReceiptWhatsAppOnServer,
+  getStoredOfflineReceipts,
+  saveAdminPhoneBookContactsOnServer,
+  recordAdminRecentCallOnServer
 } from '../utils/session';
-import { REPAIR_ITEMS } from '../data/repairItems';
+import { REPAIR_ITEMS, KENYA_ESTATES } from '../data/repairItems';
 import { AdminMediaStudio } from './AdminMediaStudio';
+import { ReceiptCardModal } from './ReceiptCardModal';
+import { PhoneBookPickerModal } from './PhoneBookPickerModal';
+import {
+  recordRecentCallOrDial,
+  saveContactToPhoneBook,
+  pickPhoneNumberOnlyFromDeviceContacts,
+  formatKenyanMpesaPhone
+} from '../utils/phoneBook';
+import { downloadReceiptPdf, bookingToUnifiedReceipt, offlineToUnifiedReceipt } from '../utils/receiptPdf';
+import { checkZetuPayStatus } from '../utils/zetupayClient';
 
 interface AdminPortalProps {
   session: SessionPass;
   onBackToHome: () => void;
   onNavigateToCustomer?: () => void;
   onNavigateToTechnician?: () => void;
-  onOpenPesapalHub?: () => void;
   onOpenHostModal?: () => void;
+  onSessionUpdated?: (updated: SessionPass) => void;
 }
 
 export const AdminPortal: React.FC<AdminPortalProps> = ({
@@ -115,10 +154,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   onBackToHome,
   onNavigateToCustomer,
   onNavigateToTechnician,
-  onOpenPesapalHub,
-  onOpenHostModal
+  onOpenHostModal,
+  onSessionUpdated
 }) => {
-  const [activeTab, setActiveTab] = useState<'bookings' | 'sessions' | 'technicians' | 'customers' | 'pricing' | 'completed_archive' | 'messages' | 'payouts' | 'media'>('bookings');
+  const [activeTab, setActiveTab] = useState<'bookings' | 'offline_receipts' | 'receipts_center' | 'sessions' | 'technicians' | 'customers' | 'pricing' | 'completed_archive' | 'messages' | 'payouts' | 'media'>('bookings');
   const [isMediaModalOpen, setIsMediaModalOpen] = useState(false);
   
   // Logged in users state
@@ -172,6 +211,116 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [payoutSearch, setPayoutSearch] = useState<string>('');
   const [cloudStatus, setCloudStatus] = useState<any>(null);
 
+  // Secure Admin System Reset / Wipe Test Data state
+  const [isResetModalOpen, setIsResetModalOpen] = useState(false);
+  const [resetConfirmationInput, setResetConfirmationInput] = useState('');
+  const [isResettingSystem, setIsResettingSystem] = useState(false);
+  const [resetStatusResult, setResetStatusResult] = useState<{ success: boolean; message: string } | null>(null);
+
+  // Admin Token Unlock state (for legacy cached admin sessions lacking HMAC token)
+  const [unlockPasswordInput, setUnlockPasswordInput] = useState('');
+  const [isUnlockingAdmin, setIsUnlockingAdmin] = useState(false);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [offlineNeedsAuth, setOfflineNeedsAuth] = useState(false);
+
+  // Admin Price Adjustment Modal state
+  const [editingPriceBooking, setEditingPriceBooking] = useState<Booking | null>(null);
+  const [adjMode, setAdjMode] = useState<'pre_payment_revision' | 'additional_charge' | 'refund'>('pre_payment_revision');
+  const [adjNewPriceKsh, setAdjNewPriceKsh] = useState<number>(0);
+  const [adjAdditionalKsh, setAdjAdditionalKsh] = useState<number>(0);
+  const [adjDiscountKsh, setAdjDiscountKsh] = useState<number>(0);
+  const [adjReason, setAdjReason] = useState<string>('');
+  const [adjNotifyWebsite, setAdjNotifyWebsite] = useState<boolean>(true);
+  const [adjNotifySms, setAdjNotifySms] = useState<boolean>(true);
+  const [adjNotifyWhatsapp, setAdjNotifyWhatsapp] = useState<boolean>(true);
+  const [isSavingPriceAdj, setIsSavingPriceAdj] = useState<boolean>(false);
+  const [priceAdjFeedback, setPriceAdjFeedback] = useState<{ success: boolean; message: string; whatsappUrl?: string } | null>(null);
+  const [sendingSuppStkId, setSendingSuppStkId] = useState<string | null>(null);
+  const [suppStkFeedback, setSuppStkFeedback] = useState<Record<string, { type: 'info' | 'success' | 'error'; message: string }>>({});
+
+  // Offline Technician Jobs & Receipts state
+  const [offlineReceipts, setOfflineReceipts] = useState<OfflineReceiptRecord[]>(() => getStoredOfflineReceipts());
+  const [offCustomerName, setOffCustomerName] = useState('');
+  const [offCustomerPhone, setOffCustomerPhone] = useState('');
+  const [offLocationSelect, setOffLocationSelect] = useState<string>(KENYA_ESTATES[0] || 'Nairobi - Westlands & Parklands');
+  const [offCustomLocation, setOffCustomLocation] = useState('');
+  const [offApplianceSelect, setOffApplianceSelect] = useState<string>(REPAIR_ITEMS[0]?.id || 'custom');
+  const [offCustomAppliance, setOffCustomAppliance] = useState('');
+  const [offRepairDesc, setOffRepairDesc] = useState('');
+  const [offTechName, setOffTechName] = useState('');
+  const [offTechPhone, setOffTechPhone] = useState('');
+  const [offLabourKsh, setOffLabourKsh] = useState<number>(1500);
+  const [offPartsKsh, setOffPartsKsh] = useState<number>(0);
+  const [offAdditionalKsh, setOffAdditionalKsh] = useState<number>(0);
+  const [offDiscountKsh, setOffDiscountKsh] = useState<number>(0);
+  const [isCreatingOfflineReceipt, setIsCreatingOfflineReceipt] = useState(false);
+  const [offlineFormFeedback, setOfflineFormFeedback] = useState<{ success: boolean; message: string } | null>(null);
+  const [offlineStkStatus, setOfflineStkStatus] = useState<
+    Record<string, { state: 'sending' | 'polling' | 'paid' | 'cancelled' | 'failed'; message: string }>
+  >({});
+  const sendingOfflineStkRef = useRef<Set<string>>(new Set());
+  const offlineStkPollTimersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+  const [contactPickerNotice, setContactPickerNotice] = useState<{
+    field: 'customer' | 'technician';
+    type: 'info' | 'error' | 'success';
+    message: string;
+  } | null>(null);
+  const [focusedPhoneField, setFocusedPhoneField] = useState<'customer' | 'technician' | null>(null);
+  const [phonePickerState, setPhonePickerState] = useState<{
+    isOpen: boolean;
+    targetField: 'customer' | 'technician';
+    initialTab: 'recent' | 'phonebook';
+    initialPaste?: boolean;
+  } | null>(null);
+
+  // Admin Receipts & Payments Center state
+  const [unifiedReceipts, setUnifiedReceipts] = useState<UnifiedReceiptData[]>([]);
+  const [priceAdjustmentsList, setPriceAdjustmentsList] = useState<PriceAdjustmentRecord[]>([]);
+  const [paymentHistoryList, setPaymentHistoryList] = useState<ZetuPayPaymentHistoryEntry[]>([]);
+  const [auditLogsList, setAuditLogsList] = useState<AdminAuditLogEntry[]>([]);
+  const [receiptCenterSubTab, setReceiptCenterSubTab] = useState<'receipts' | 'adjustments' | 'payments' | 'audit'>('receipts');
+  const [receiptSearch, setReceiptSearch] = useState('');
+  const [receiptSourceFilter, setReceiptSourceFilter] = useState<string>('all');
+  const [receiptStatusFilter, setReceiptStatusFilter] = useState<string>('all');
+  const [isLoadingReceiptsOverview, setIsLoadingReceiptsOverview] = useState(false);
+  const [receiptsOverviewError, setReceiptsOverviewError] = useState<string | null>(null);
+
+  // Active Receipt Modal & WhatsApp Dispatch state
+  const [activeReceiptModalData, setActiveReceiptModalData] = useState<UnifiedReceiptData | null>(null);
+  const [waDispatchResult, setWaDispatchResult] = useState<Record<string, { loading?: boolean; deliveredViaApi?: boolean; providerConfigured?: boolean; messageId?: string; apiError?: string; whatsappUrl?: string; receiptLink?: string; error?: string }>>({});
+
+  const handleExecuteSystemReset = async () => {
+    if (resetConfirmationInput.trim().toUpperCase() !== 'RESET') return;
+    setIsResettingSystem(true);
+    setResetStatusResult(null);
+
+    const result = await resetSystemTestDataOnServer('RESET');
+    setIsResettingSystem(false);
+
+    if (result.success) {
+      setResetStatusResult({
+        success: true,
+        message: result.message || 'System test data successfully wiped. All test customer bookings, orders, and payout history have been cleared to KES 0.00. Approved technicians and login accounts are safely preserved.'
+      });
+      // Clear local state immediately
+      setBookings([]);
+      setPayoutLedger([]);
+      setAdminMessages([]);
+      setSmsLogs([]);
+      await loadAllData(true);
+      setTimeout(() => {
+        setIsResetModalOpen(false);
+        setResetConfirmationInput('');
+        setResetStatusResult(null);
+      }, 3000);
+    } else {
+      setResetStatusResult({
+        success: false,
+        message: result.error || 'Failed to wipe system test data. Security verification rejected.'
+      });
+    }
+  };
+
   const loadAllData = async (forcePricing: boolean = false) => {
     setBookings(getStoredBookings());
     setTechnicians(getStoredTechnicians());
@@ -220,6 +369,548 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     fetchSmsLogs().then(logs => setSmsLogs(logs)).catch(() => {});
     fetchPayoutLedger().then(p => setPayoutLedger(p)).catch(() => {});
     fetchCloudStatus().then(st => { if (st) setCloudStatus(st); }).catch(() => {});
+
+    if (session.adminToken && (activeTab === 'offline_receipts' || activeTab === 'receipts_center')) {
+      loadReceiptsOverview();
+    }
+  };
+
+  const loadReceiptsOverview = async () => {
+    if (!session.adminToken) return;
+    setIsLoadingReceiptsOverview(true);
+    setReceiptsOverviewError(null);
+    const res = await fetchAdminReceiptsOverviewOnServer();
+    setIsLoadingReceiptsOverview(false);
+    if (res.success) {
+      setOfflineNeedsAuth(false);
+      if (Array.isArray(res.receipts)) setUnifiedReceipts(res.receipts);
+      if (Array.isArray(res.offlineReceipts)) setOfflineReceipts(res.offlineReceipts);
+      if (Array.isArray(res.priceAdjustments)) setPriceAdjustmentsList(res.priceAdjustments);
+      if (Array.isArray(res.paymentHistory)) setPaymentHistoryList(res.paymentHistory);
+      if (Array.isArray(res.auditLogs)) setAuditLogsList(res.auditLogs);
+    } else if (res.error) {
+      if (res.unauthorized) {
+        setOfflineNeedsAuth(true);
+      }
+      setReceiptsOverviewError(res.error);
+    }
+  };
+
+  const handleUnlockAdminSession = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!unlockPasswordInput.trim()) return false;
+    setIsUnlockingAdmin(true);
+    setUnlockError(null);
+    const authRes = await authenticateAdminWithServer(unlockPasswordInput.trim(), session.name || 'Super Administrator');
+    setIsUnlockingAdmin(false);
+    if (authRes.success && authRes.token) {
+      const updatedSession = createAdminSession(authRes.name || session.name, authRes.token);
+      setUnlockPasswordInput('');
+      setOfflineNeedsAuth(false);
+      if (onSessionUpdated) {
+        onSessionUpdated(updatedSession);
+      }
+      await loadAllData(true);
+      return true;
+    } else {
+      setUnlockError(authRes.error || 'Incorrect administrator password.');
+      return false;
+    }
+  };
+
+  const openEditPriceModal = (b: Booking) => {
+    const baseOrig = b.originalEstimatedTotalKsh || b.estimatedTotalKsh || 0;
+    setEditingPriceBooking(b);
+    setPriceAdjFeedback(null);
+    setAdjReason('');
+    setAdjNotifyWebsite(true);
+    setAdjNotifySms(true);
+    setAdjNotifyWhatsapp(true);
+    if (b.paymentStatus === 'paid') {
+      setAdjMode('additional_charge');
+      setAdjAdditionalKsh(500);
+      setAdjDiscountKsh(0);
+      setAdjNewPriceKsh(baseOrig);
+    } else {
+      setAdjMode('pre_payment_revision');
+      setAdjAdditionalKsh(b.additionalChargesKsh || 0);
+      setAdjDiscountKsh(b.discountKsh || 0);
+      setAdjNewPriceKsh(b.estimatedTotalKsh || baseOrig);
+    }
+  };
+
+  const handleSavePriceAdjustment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPriceBooking) return;
+    if (!adjReason.trim()) {
+      setPriceAdjFeedback({ success: false, message: 'Please enter a reason for the price change (e.g. extra labour or spare parts).' });
+      return;
+    }
+
+    const channels: ('website' | 'whatsapp' | 'sms')[] = [];
+    if (adjNotifyWebsite) channels.push('website');
+    if (adjNotifySms) channels.push('sms');
+    if (adjNotifyWhatsapp) channels.push('whatsapp');
+
+    setIsSavingPriceAdj(true);
+    setPriceAdjFeedback(null);
+
+    const isPaid = editingPriceBooking.paymentStatus === 'paid';
+    const res = await adjustBookingPriceOnServer(editingPriceBooking.id, {
+      adjustmentMode: isPaid ? (adjMode === 'refund' ? 'refund' : 'additional_charge') : 'revision',
+      newPriceKsh: isPaid ? undefined : Number(adjNewPriceKsh),
+      additionalChargesKsh: isPaid ? Number(adjAdditionalKsh) : Number(adjAdditionalKsh),
+      discountKsh: isPaid ? 0 : Number(adjDiscountKsh),
+      reason: adjReason.trim(),
+      notifyChannels: channels
+    });
+
+    setIsSavingPriceAdj(false);
+    if (res.success && res.booking) {
+      setEditingPriceBooking(res.booking);
+      setPriceAdjFeedback({
+        success: true,
+        message: 'Price adjustment confirmed and saved. Customer notification logged.',
+        whatsappUrl: res.whatsappUrl
+      });
+      await loadAllData(false);
+      await loadReceiptsOverview();
+    } else {
+      setPriceAdjFeedback({
+        success: false,
+        message: res.error || 'Failed to save price adjustment.'
+      });
+    }
+  };
+
+  const handleTriggerSupplementalStk = async (booking: Booking, adj: PriceAdjustmentRecord) => {
+    setSendingSuppStkId(adj.id);
+    setSuppStkFeedback(prev => ({
+      ...prev,
+      [adj.id]: { type: 'info', message: `Sending M-Pesa STK Push to ${booking.customerPhone}...` }
+    }));
+
+    const res = await sendSupplementalStkOnServer(booking.id, adj.id, booking.customerPhone);
+    setSendingSuppStkId(null);
+
+    if (!res.success || !res.reference) {
+      setSuppStkFeedback(prev => ({
+        ...prev,
+        [adj.id]: { type: 'error', message: res.error || 'Failed to initiate supplemental STK Push.' }
+      }));
+      return;
+    }
+
+    setSuppStkFeedback(prev => ({
+      ...prev,
+      [adj.id]: {
+        type: 'info',
+        message: res.message || `Check customer phone (${booking.customerPhone}) for M-Pesa PIN prompt. Waiting for confirmation...`
+      }
+    }));
+
+    const ref = res.reference;
+    const paymentKey = res.paymentKey;
+    let attempts = 0;
+    const poll = setInterval(async () => {
+      attempts += 1;
+      const st = await checkZetuPayStatus(ref, paymentKey);
+      if (st.paid || st.status === 'paid') {
+        clearInterval(poll);
+        setSuppStkFeedback(prev => ({
+          ...prev,
+          [adj.id]: {
+            type: 'success',
+            message: `Confirmed PAID via M-Pesa (Ref: ${st.confirmationCode || ref}).`
+          }
+        }));
+        loadAllData(false);
+        loadReceiptsOverview();
+      } else if (st.status === 'failed') {
+        clearInterval(poll);
+        setSuppStkFeedback(prev => ({
+          ...prev,
+          [adj.id]: {
+            type: 'error',
+            message: st.message || 'Customer declined or M-Pesa prompt failed. You may retry.'
+          }
+        }));
+        loadAllData(false);
+      } else if (attempts >= 25) {
+        clearInterval(poll);
+        setSuppStkFeedback(prev => ({
+          ...prev,
+          [adj.id]: {
+            type: 'info',
+            message: 'Still awaiting customer M-Pesa confirmation. Check status or retry if needed.'
+          }
+        }));
+      }
+    }, 3000);
+  };
+
+  const handleCreateOfflineReceipt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const resolvedLocation = offLocationSelect === '__custom__' ? offCustomLocation.trim() : offLocationSelect;
+    const selectedCatalog = REPAIR_ITEMS.find(i => i.id === offApplianceSelect);
+    const resolvedAppliance = offApplianceSelect === '__custom__'
+      ? offCustomAppliance.trim()
+      : (selectedCatalog?.name || offApplianceSelect);
+
+    const missing: string[] = [];
+    if (!offCustomerName.trim()) missing.push('Customer Full Name');
+    if (!offCustomerPhone.trim()) missing.push('Customer M-Pesa Phone');
+    if (!resolvedLocation) missing.push('Customer Location');
+    if (!resolvedAppliance) missing.push('Appliance / Equipment');
+    if (!offRepairDesc.trim()) missing.push('Repair Description');
+    if (!offTechName.trim()) missing.push('Offline Technician Name');
+    if (!offTechPhone.trim()) missing.push('Technician Phone');
+
+    if (missing.length > 0) {
+      setOfflineFormFeedback({
+        success: false,
+        message: `Please complete required fields: ${missing.join(', ')}.`
+      });
+      return;
+    }
+
+    const totalCalc =
+      Math.max(0, Number(offLabourKsh) || 0) +
+      Math.max(0, Number(offPartsKsh) || 0) +
+      Math.max(0, Number(offAdditionalKsh) || 0) -
+      Math.max(0, Number(offDiscountKsh) || 0);
+    if (totalCalc < 1) {
+      setOfflineFormFeedback({
+        success: false,
+        message: 'Total payable amount must be at least Ksh. 1.'
+      });
+      return;
+    }
+
+    // Ensure admin security token is valid (if missing or flagged expired, unlock inline first)
+    if (!session.adminToken || offlineNeedsAuth) {
+      if (unlockPasswordInput.trim()) {
+        const unlocked = await handleUnlockAdminSession();
+        if (!unlocked) {
+          setOfflineFormFeedback({
+            success: false,
+            message: unlockError || 'Incorrect administrator password. Please re-enter and try again.'
+          });
+          return;
+        }
+      } else {
+        setOfflineNeedsAuth(true);
+        setOfflineFormFeedback({
+          success: false,
+          message: 'Please enter your Administrator Password in the authorization box below, then click Generate Offline Receipt.'
+        });
+        return;
+      }
+    }
+
+    setIsCreatingOfflineReceipt(true);
+    setOfflineFormFeedback(null);
+
+    const res = await createOfflineReceiptOnServer({
+      customerName: offCustomerName.trim(),
+      customerPhone: offCustomerPhone.trim(),
+      customerLocation: resolvedLocation,
+      applianceName: resolvedAppliance,
+      repairDescription: offRepairDesc.trim(),
+      technicianName: offTechName.trim(),
+      technicianPhone: offTechPhone.trim(),
+      labourChargeKsh: Number(offLabourKsh) || 0,
+      partsChargeKsh: Number(offPartsKsh) || 0,
+      additionalChargeKsh: Number(offAdditionalKsh) || 0,
+      discountKsh: Number(offDiscountKsh) || 0
+    });
+
+    setIsCreatingOfflineReceipt(false);
+    if (res.success && res.offlineReceipt) {
+      setOfflineNeedsAuth(false);
+      const custRecent = {
+        name: res.offlineReceipt.customerName,
+        phone: res.offlineReceipt.customerPhone,
+        role: 'customer' as const,
+        location: res.offlineReceipt.customerLocation,
+        sourceLabel: `Offline Receipt ${res.offlineReceipt.receiptNumber}`
+      };
+      const techRecent = {
+        name: res.offlineReceipt.technicianName,
+        phone: res.offlineReceipt.technicianPhone,
+        role: 'technician' as const,
+        location: res.offlineReceipt.customerLocation,
+        sourceLabel: `Offline Tech · ${res.offlineReceipt.receiptNumber}`
+      };
+      recordRecentCallOrDial(custRecent);
+      recordRecentCallOrDial(techRecent);
+      recordAdminRecentCallOnServer(custRecent);
+      recordAdminRecentCallOnServer(techRecent);
+      setOfflineReceipts(prev => [res.offlineReceipt!, ...prev.filter(r => r.id !== res.offlineReceipt!.id)]);
+      setOfflineFormFeedback({
+        success: true,
+        message: `Official Receipt ${res.offlineReceipt.receiptNumber} generated cleanly (Ksh. ${res.offlineReceipt.totalAmountKsh.toLocaleString()}). Ready for M-Pesa STK Push or WhatsApp delivery.`
+      });
+      setOffCustomerName('');
+      setOffCustomerPhone('');
+      setOffRepairDesc('');
+      setOffTechName('');
+      setOffTechPhone('');
+      setOffLabourKsh(1500);
+      setOffPartsKsh(0);
+      setOffAdditionalKsh(0);
+      setOffDiscountKsh(0);
+      setFocusedPhoneField(null);
+      setActiveReceiptModalData(offlineToUnifiedReceipt(res.offlineReceipt));
+      loadReceiptsOverview();
+    } else {
+      if (res.unauthorized) {
+        setOfflineNeedsAuth(true);
+      }
+      setOfflineFormFeedback({
+        success: false,
+        message: res.unauthorized
+          ? 'Your administrator security session expired. Enter your admin password in the authorization box below and click Generate Offline Receipt.'
+          : (res.error || 'Failed to generate offline technician receipt.')
+      });
+    }
+  };
+
+  const handlePickPhoneOnlyFromContacts = async (field: 'customer' | 'technician') => {
+    setContactPickerNotice(null);
+    const res = await pickPhoneNumberOnlyFromDeviceContacts();
+    if (res.phone) {
+      if (field === 'customer') {
+        setOffCustomerPhone(res.phone);
+      } else {
+        setOffTechPhone(res.phone);
+      }
+      const isKenyanMpesa = /^254[71]\d{8}$/.test(res.phone);
+      setContactPickerNotice({
+        field,
+        type: isKenyanMpesa ? 'success' : 'info',
+        message: isKenyanMpesa
+          ? `Selected & formatted for M-Pesa: ${res.phone}`
+          : `Selected ${res.phone}. Note: M-Pesa STK Push requires Kenyan 2547... or 2541... format.`
+      });
+      return;
+    }
+
+    if (res.cancelledByUser) {
+      setContactPickerNotice({
+        field,
+        type: 'info',
+        message: 'No contact selected. You can tap Contacts again or enter the phone number manually.'
+      });
+      return;
+    }
+
+    setContactPickerNotice({
+      field,
+      type: res.supported ? 'info' : 'error',
+      message:
+        res.error ||
+        'Device Contact Picker is unsupported on this browser. Please type the phone number manually or use Recent / Phone Book.'
+    });
+  };
+
+  const handlePreviewDraftOfflineReceipt = () => {
+    const resolvedLocation =
+      offLocationSelect === '__custom__' ? offCustomLocation.trim() : offLocationSelect;
+    const resolvedAppliance =
+      offApplianceSelect === '__custom__'
+        ? offCustomAppliance.trim()
+        : REPAIR_ITEMS.find((i) => i.id === offApplianceSelect)?.name || offApplianceSelect;
+
+    const labour = Math.max(0, Math.round(Number(offLabourKsh) || 0));
+    const parts = Math.max(0, Math.round(Number(offPartsKsh) || 0));
+    const additional = Math.max(0, Math.round(Number(offAdditionalKsh) || 0));
+    const discount = Math.max(0, Math.round(Number(offDiscountKsh) || 0));
+    const totalAmountKsh = Math.max(0, labour + parts + additional - discount);
+
+    const previewReceipt: UnifiedReceiptData = {
+      id: 'PREVIEW-DRAFT',
+      source: 'offline_technician',
+      receiptNumber: 'PREVIEW (NOT YET ISSUED)',
+      createdAt: Date.now(),
+      customerName: offCustomerName.trim() || 'Customer Name (Preview)',
+      customerPhone: formatKenyanMpesaPhone(offCustomerPhone.trim()) || offCustomerPhone.trim() || '2547XXXXXXXX',
+      customerLocation: resolvedLocation || 'Location / Estate',
+      technicianName: offTechName.trim() || 'Assigned Field Technician',
+      technicianPhone: formatKenyanMpesaPhone(offTechPhone.trim()) || offTechPhone.trim() || OFFICE_PHONE_DISPLAY,
+      applianceName: resolvedAppliance || 'Appliance / Equipment',
+      repairDescription:
+        offRepairDesc.trim() || 'Repair description & findings will appear here once entered.',
+      labourChargeKsh: labour,
+      partsChargeKsh: parts,
+      additionalChargeKsh: additional,
+      discountKsh: discount,
+      totalAmountKsh,
+      paymentMethod: 'M-Pesa STK Push (ZetuPay)',
+      paymentStatus: 'unpaid',
+      guaranteeText: 'Preview Mode — Generate Receipt to issue official number & collect via M-Pesa'
+    };
+
+    setActiveReceiptModalData(previewReceipt);
+  };
+
+  const handleSendOfflineStk = async (rec: OfflineReceiptRecord, forceRetry: boolean = false) => {
+    if (sendingOfflineStkRef.current.has(rec.id)) {
+      return;
+    }
+
+    if (!session.adminToken) {
+      setOfflineNeedsAuth(true);
+      setOfflineStkStatus(prev => ({
+        ...prev,
+        [rec.id]: {
+          state: 'failed',
+          message: 'Please enter your Administrator Password in the authorization box on the left to unlock sending M-Pesa prompts.'
+        }
+      }));
+      return;
+    }
+
+    const formattedCustomerPhone = formatKenyanMpesaPhone(rec.customerPhone);
+    if (!/^254[71]\d{8}$/.test(formattedCustomerPhone)) {
+      setOfflineStkStatus(prev => ({
+        ...prev,
+        [rec.id]: {
+          state: 'failed',
+          message: `Invalid customer M-Pesa phone "${rec.customerPhone}". Must be a valid Kenyan mobile number (e.g. 254712345678 or 0712345678).`
+        }
+      }));
+      return;
+    }
+
+    sendingOfflineStkRef.current.add(rec.id);
+    if (offlineStkPollTimersRef.current[rec.id]) {
+      clearInterval(offlineStkPollTimersRef.current[rec.id]);
+      delete offlineStkPollTimersRef.current[rec.id];
+    }
+
+    setOfflineStkStatus(prev => ({
+      ...prev,
+      [rec.id]: {
+        state: 'sending',
+        message: `Initiating ZetuPay M-Pesa STK Push to ${formattedCustomerPhone} for Ksh. ${rec.totalAmountKsh.toLocaleString()}...`
+      }
+    }));
+
+    try {
+      const res = await sendOfflineReceiptStkOnServer(rec.id, formattedCustomerPhone, forceRetry);
+      if (res.offlineReceipt) {
+        setOfflineReceipts(prev => prev.map(r => (r.id === rec.id ? res.offlineReceipt! : r)));
+      }
+
+      if (res.unauthorized) {
+        setOfflineNeedsAuth(true);
+      }
+
+      if (!res.success || !res.reference) {
+        setOfflineStkStatus(prev => ({
+          ...prev,
+          [rec.id]: {
+            state: 'failed',
+            message: res.error || res.message || 'ZetuPay STK Push initiation failed.'
+          }
+        }));
+        return;
+      }
+
+      setOfflineStkStatus(prev => ({
+        ...prev,
+        [rec.id]: {
+          state: 'polling',
+          message:
+            res.message ||
+            `PENDING: M-Pesa prompt sent to ${formattedCustomerPhone} for Ksh. ${rec.totalAmountKsh.toLocaleString()}. Awaiting customer PIN confirmation...`
+        }
+      }));
+
+      const ref = res.reference;
+      const paymentKey = res.paymentKey;
+      let attempts = 0;
+      const poll = setInterval(async () => {
+        attempts += 1;
+        const st = await checkZetuPayStatus(ref, paymentKey);
+        if (st.offlineReceipt) {
+          setOfflineReceipts(prev => prev.map(r => (r.id === rec.id ? st.offlineReceipt! : r)));
+        }
+        if (st.paid || st.status === 'paid') {
+          clearInterval(poll);
+          delete offlineStkPollTimersRef.current[rec.id];
+          setOfflineStkStatus(prev => ({
+            ...prev,
+            [rec.id]: {
+              state: 'paid',
+              message: `PAID: Payment confirmed via M-Pesa! Ref: ${st.confirmationCode || ref}`
+            }
+          }));
+          loadReceiptsOverview();
+        } else if (st.status === 'cancelled') {
+          clearInterval(poll);
+          delete offlineStkPollTimersRef.current[rec.id];
+          setOfflineStkStatus(prev => ({
+            ...prev,
+            [rec.id]: {
+              state: 'cancelled',
+              message: st.message || 'CANCELLED: Customer cancelled the M-Pesa prompt. Click Retry to send a fresh prompt.'
+            }
+          }));
+          loadReceiptsOverview();
+        } else if (st.status === 'failed') {
+          clearInterval(poll);
+          delete offlineStkPollTimersRef.current[rec.id];
+          setOfflineStkStatus(prev => ({
+            ...prev,
+            [rec.id]: {
+              state: 'failed',
+              message: st.message || 'FAILED: M-Pesa payment could not be completed. Click Retry to try again.'
+            }
+          }));
+          loadReceiptsOverview();
+        } else if (attempts >= 25) {
+          clearInterval(poll);
+          delete offlineStkPollTimersRef.current[rec.id];
+          setOfflineStkStatus(prev => ({
+            ...prev,
+            [rec.id]: {
+              state: 'polling',
+              message: 'PENDING: Still awaiting M-Pesa callback confirmation. If customer missed the prompt, wait a few seconds and click Retry.'
+            }
+          }));
+        }
+      }, 3000);
+
+      offlineStkPollTimersRef.current[rec.id] = poll;
+    } finally {
+      sendingOfflineStkRef.current.delete(rec.id);
+    }
+  };
+
+  const handleSendWhatsAppReceipt = async (receiptNumber: string) => {
+    setWaDispatchResult(prev => ({
+      ...prev,
+      [receiptNumber]: { loading: true }
+    }));
+    const res = await sendReceiptWhatsAppOnServer(receiptNumber);
+    setWaDispatchResult(prev => ({
+      ...prev,
+      [receiptNumber]: {
+        loading: false,
+        deliveredViaApi: res.deliveredViaApi,
+        providerConfigured: res.providerConfigured,
+        messageId: res.whatsappMessageId,
+        apiError: res.apiError,
+        whatsappUrl: res.whatsappUrl,
+        receiptLink: res.receiptLink,
+        error: res.success ? undefined : (res.error || 'Failed to prepare WhatsApp dispatch')
+      }
+    }));
+    if (activeTab === 'receipts_center') {
+      loadReceiptsOverview();
+    }
   };
 
   useEffect(() => {
@@ -237,7 +928,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       clearInterval(interval);
       window.removeEventListener('app_data_sync', handleSync);
     };
-  }, [activeTab]);
+  }, [activeTab, session.adminToken]);
 
   // Update booking status
   const handleUpdateStatus = (id: string, newStatus: Booking['status']) => {
@@ -340,6 +1031,25 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       }
     } finally {
       setApprovingTechId(null);
+    }
+  };
+
+  // Toggle Free vs. Paid Technician Registration
+  const [isTogglingFreeReg, setIsTogglingFreeReg] = useState(false);
+  const handleToggleFreeRegistration = async (newVal: boolean) => {
+    setIsTogglingFreeReg(true);
+    try {
+      const success = await toggleFreeTechnicianRegistrationOnServer(newVal);
+      if (success) {
+        setPricing(prev => ({
+          ...prev,
+          allowFreeTechnicianRegistration: newVal,
+          freeTechnicianRegistrationEnabled: newVal
+        }));
+      }
+    } finally {
+      setIsTogglingFreeReg(false);
+      await loadAllData(true);
     }
   };
 
@@ -549,15 +1259,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 <span>Technician Space</span>
               </button>
             )}
-            {onOpenPesapalHub && (
-              <button
-                onClick={onOpenPesapalHub}
-                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-md shadow-emerald-950/30 transition-all cursor-pointer"
-              >
-                <CreditCard className="w-3.5 h-3.5" />
-                <span>Pesapal Gateway</span>
-              </button>
-            )}
             {onOpenHostModal && (
               <button
                 onClick={onOpenHostModal}
@@ -568,6 +1269,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             )}
             <button
+              onClick={() => {
+                setResetConfirmationInput('');
+                setResetStatusResult(null);
+                setIsResetModalOpen(true);
+              }}
+              className="px-3 py-1.5 rounded-lg bg-red-950/80 hover:bg-red-900 text-red-200 border border-red-700/60 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all cursor-pointer"
+              title="Securely wipe test bookings, orders, and payout history while preserving technicians and credentials"
+            >
+              <Trash2 className="w-3.5 h-3.5 text-red-400" />
+              <span>Reset System Data</span>
+            </button>
+            <button
               onClick={onBackToHome}
               className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white text-xs font-semibold border border-slate-700 transition-all cursor-pointer"
             >
@@ -576,6 +1289,37 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Inline Admin Token Unlock Banner (if session loaded before server token issuance) */}
+      {!session.adminToken && (
+        <div className="bg-amber-950/80 border-b border-amber-500/40 px-4 sm:px-6 lg:px-8 py-3">
+          <form onSubmit={handleUnlockAdminSession} className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs text-amber-200">
+              <Lock className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                <strong>Admin Security Token Required:</strong> Verify your administrator password once to authorize Price Adjustments, Offline Receipts, WhatsApp Dispatch, and STK Pushes.
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="password"
+                value={unlockPasswordInput}
+                onChange={(e) => setUnlockPasswordInput(e.target.value)}
+                placeholder="Enter admin password..."
+                className="px-3 py-1.5 bg-slate-900 border border-amber-500/40 rounded-lg text-xs text-white focus:outline-none focus:border-amber-400"
+              />
+              <button
+                type="submit"
+                disabled={isUnlockingAdmin}
+                className="px-3.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-xs rounded-lg cursor-pointer disabled:opacity-60"
+              >
+                {isUnlockingAdmin ? 'Verifying...' : 'Authorize Session'}
+              </button>
+              {unlockError && <span className="text-xs text-rose-300 font-semibold">{unlockError}</span>}
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Main KPI Row */}
       <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 pt-6 pb-2">
@@ -595,14 +1339,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
           <div className="bg-slate-800/80 border border-slate-700/80 rounded-2xl p-4 shadow-sm">
             <div className="flex items-center justify-between text-xs text-slate-400 font-medium mb-1">
-              <span>Tech 85% Disbursed</span>
+              <span>Tech 85% Share</span>
               <DollarSign className="w-4 h-4 text-emerald-400" />
             </div>
             <div className="text-2xl font-black text-emerald-400 font-mono">
               Ksh. {totalTechDisbursedKsh.toLocaleString()}
             </div>
             <div className="text-[11px] text-slate-400 mt-1">
-              Sent directly to tech M-Pesa
+              Credited to tech earnings ledger
             </div>
           </div>
 
@@ -660,6 +1404,30 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           >
             <Wrench className="w-4 h-4" />
             <span>Active &amp; All Bookings ({bookings.length})</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('offline_receipts')}
+            className={`flex items-center gap-2 px-4 py-3 text-xs sm:text-sm font-semibold border-b-2 transition-all cursor-pointer whitespace-nowrap ${
+              activeTab === 'offline_receipts'
+                ? 'border-orange-500 text-orange-400 bg-orange-500/10 rounded-t-lg'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Receipt className="w-4 h-4 text-orange-400" />
+            <span>Offline Tech Jobs &amp; Receipts ({offlineReceipts.length})</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('receipts_center')}
+            className={`flex items-center gap-2 px-4 py-3 text-xs sm:text-sm font-semibold border-b-2 transition-all cursor-pointer whitespace-nowrap ${
+              activeTab === 'receipts_center'
+                ? 'border-purple-500 text-purple-300 bg-purple-500/10 rounded-t-lg'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <ClipboardList className="w-4 h-4 text-purple-400" />
+            <span>Receipts &amp; Payments Center</span>
           </button>
 
           <button
@@ -821,7 +1589,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300 mt-1">
                         <span className="flex items-center gap-1">
                           <Phone className="w-3.5 h-3.5 text-emerald-400" />
-                          <a href={`tel:${b.customerPhone}`} className="hover:underline font-mono">
+                          <a
+                            href={`tel:${b.customerPhone}`}
+                            onClick={() =>
+                              recordRecentCallOrDial({
+                                name: b.customerName,
+                                phone: b.customerPhone,
+                                role: 'customer',
+                                location: b.estate,
+                                sourceLabel: `Dialed · Booking #${b.id}`
+                              })
+                            }
+                            className="hover:underline font-mono"
+                          >
                             {b.customerPhone}
                           </a>
                         </span>
@@ -903,16 +1683,109 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         </div>
                         <div className="flex items-center justify-between">
                           <span className="text-slate-400">Technician Phone:</span>
-                          <a href={`tel:${b.technicianPhone}`} className="font-mono text-sky-400 hover:underline">
+                          <a
+                            href={`tel:${b.technicianPhone}`}
+                            onClick={() =>
+                              recordRecentCallOrDial({
+                                name: b.technicianName || 'Assigned Technician',
+                                phone: b.technicianPhone,
+                                role: 'technician',
+                                location: b.estate,
+                                sourceLabel: `Dialed · Tech #${b.id}`
+                              })
+                            }
+                            className="font-mono text-sky-400 hover:underline"
+                          >
                             {b.technicianPhone}
                           </a>
                         </div>
                         <div className="flex items-center justify-between">
-                          <span className="text-slate-400">Estimated Total:</span>
-                          <span className="font-mono font-bold text-white text-sm">
-                            Ksh. {(b.estimatedTotalKsh || 0).toLocaleString()}
+                          <span className="text-slate-400">
+                            {b.originalEstimatedTotalKsh !== undefined && b.originalEstimatedTotalKsh !== b.estimatedTotalKsh
+                              ? 'Revised Final Total:'
+                              : 'Estimated Total:'}
                           </span>
+                          <div className="text-right">
+                            {b.originalEstimatedTotalKsh !== undefined && b.originalEstimatedTotalKsh !== b.estimatedTotalKsh && (
+                              <span className="text-[11px] line-through text-slate-500 mr-2 font-mono">
+                                Ksh. {b.originalEstimatedTotalKsh.toLocaleString()}
+                              </span>
+                            )}
+                            <span className="font-mono font-bold text-white text-sm">
+                              Ksh. {(b.estimatedTotalKsh || 0).toLocaleString()}
+                            </span>
+                          </div>
                         </div>
+
+                        {b.priceAdjustmentReason && (
+                          <div className="p-2 rounded-lg bg-orange-950/50 border border-orange-500/40 text-[11px] text-orange-200 space-y-0.5">
+                            <div className="font-bold text-orange-300">
+                              Admin Price Adjusted {b.priceAdjustedBy ? `by ${b.priceAdjustedBy}` : ''}:
+                            </div>
+                            <div>Reason: {b.priceAdjustmentReason}</div>
+                            {(b.additionalChargesKsh || b.discountKsh) ? (
+                              <div className="font-mono text-[10px] text-amber-300">
+                                {b.additionalChargesKsh ? `+Ksh. ${b.additionalChargesKsh.toLocaleString()} add-on ` : ''}
+                                {b.discountKsh ? `-Ksh. ${b.discountKsh.toLocaleString()} discount` : ''}
+                              </div>
+                            ) : null}
+                          </div>
+                        )}
+
+                        {Array.isArray(b.priceAdjustments) && b.priceAdjustments.some(a => a.adjustmentType === 'additional_charge') && (
+                          <div className="pt-2 space-y-1.5 border-t border-slate-800">
+                            <div className="text-[10px] font-bold uppercase text-purple-300">
+                              Post-Payment Additional Charges:
+                            </div>
+                            {b.priceAdjustments
+                              .filter(a => a.adjustmentType === 'additional_charge')
+                              .map((adj) => (
+                                <div key={adj.id} className="p-2 rounded-lg bg-purple-950/50 border border-purple-500/40 space-y-1.5">
+                                  <div className="flex items-center justify-between text-[11px]">
+                                    <span className="text-slate-200 font-semibold">
+                                      +Ksh. {adj.additionalChargesKsh.toLocaleString()} ({adj.reason})
+                                    </span>
+                                    <span className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
+                                      adj.supplementalPaymentStatus === 'paid'
+                                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                        : adj.supplementalPaymentStatus === 'failed'
+                                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                        : 'bg-orange-500/20 text-orange-300 border border-orange-500/40'
+                                    }`}>
+                                      {adj.supplementalPaymentStatus || 'unpaid'}
+                                    </span>
+                                  </div>
+                                  {adj.supplementalPaymentStatus !== 'paid' && (
+                                    <button
+                                      type="button"
+                                      disabled={sendingSuppStkId === adj.id}
+                                      onClick={() => handleTriggerSupplementalStk(b, adj)}
+                                      className="w-full py-1.5 px-2.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                    >
+                                      {sendingSuppStkId === adj.id ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Smartphone className="w-3.5 h-3.5" />
+                                      )}
+                                      <span>Send M-Pesa STK Push for Add-On</span>
+                                    </button>
+                                  )}
+                                  {suppStkFeedback[adj.id] && (
+                                    <div className={`text-[10px] font-medium ${
+                                      suppStkFeedback[adj.id].type === 'success'
+                                        ? 'text-emerald-300'
+                                        : suppStkFeedback[adj.id].type === 'error'
+                                        ? 'text-rose-300'
+                                        : 'text-amber-200'
+                                    }`}>
+                                      {suppStkFeedback[adj.id].message}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                          </div>
+                        )}
+
                         <div className="pt-2 border-t border-slate-800 space-y-1 text-[11px]">
                           <div className="flex justify-between text-emerald-400">
                             <span>85% Technician M-Pesa:</span>
@@ -952,6 +1825,26 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      {/* EDIT PRICE Button */}
+                      <button
+                        type="button"
+                        onClick={() => openEditPriceModal(b)}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-orange-600 to-purple-700 hover:from-orange-500 hover:to-purple-600 text-white text-xs font-extrabold transition-all cursor-pointer shadow-sm border border-orange-400/40"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>EDIT PRICE</span>
+                      </button>
+
+                      {/* View Official Receipt */}
+                      <button
+                        type="button"
+                        onClick={() => setActiveReceiptModalData(bookingToUnifiedReceipt(b))}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-900/70 hover:bg-purple-800 text-purple-100 border border-purple-500/40 text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        <Receipt className="w-3.5 h-3.5 text-orange-300" />
+                        <span>Receipt</span>
+                      </button>
+
                       {/* Live Dispatch Technician Selector */}
                       {b.status !== 'completed' && (
                         <div className="flex items-center gap-1.5 bg-slate-900/90 border border-slate-700/80 rounded-lg p-1 text-xs">
@@ -989,6 +1882,974 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {/* ========================================================= */}
+        {/* NEW TAB: OFFLINE TECHNICIAN JOBS & RECEIPTS + M-PESA STK  */}
+        {/* ========================================================= */}
+        {activeTab === 'offline_receipts' && (
+          <div className="space-y-6">
+            <div className="bg-gradient-to-r from-orange-950/70 via-slate-900 to-purple-950/70 border border-orange-500/40 rounded-2xl p-6 shadow-lg">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-orange-600 to-purple-700 text-white flex items-center justify-center shadow-lg">
+                    <Receipt className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="text-lg sm:text-xl font-black text-white tracking-tight">
+                      Offline Technician Jobs &amp; Official Receipts
+                    </h3>
+                    <p className="text-xs text-slate-300 mt-1 max-w-2xl">
+                      Record jobs completed by walk-in or unregistered offline technicians, issue official HBElectronics receipts, send live ZetuPay M-Pesa STK Push payment prompts, and dispatch branded Chalk Orange &amp; Purple receipts via WhatsApp or PDF.
+                    </p>
+                  </div>
+                </div>
+                <div className="bg-slate-900/90 px-4 py-2.5 rounded-xl border border-purple-500/40 text-right">
+                  <span className="text-[10px] uppercase font-bold text-orange-300 block">Offline Receipts</span>
+                  <span className="text-lg font-black text-white font-mono">{offlineReceipts.length} Issued</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid lg:grid-cols-12 gap-6">
+              {/* Creation Form (Left 5 cols) */}
+              <div className="lg:col-span-5 bg-slate-800/90 border border-slate-700 rounded-2xl p-5 shadow-md space-y-4">
+                <h4 className="text-sm font-black text-orange-300 uppercase tracking-wider flex items-center gap-2 border-b border-slate-700 pb-3">
+                  <Plus className="w-4 h-4" />
+                  <span>Create Offline Technician Job &amp; Receipt</span>
+                </h4>
+
+                {offlineFormFeedback && (
+                  <div className={`p-3 rounded-xl text-xs font-semibold border flex items-start gap-2 ${
+                    offlineFormFeedback.success
+                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-200'
+                      : 'bg-rose-500/20 border-rose-500/40 text-rose-200'
+                  }`}>
+                    {offlineFormFeedback.success ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                    )}
+                    <span>{offlineFormFeedback.message}</span>
+                  </div>
+                )}
+
+                <form onSubmit={handleCreateOfflineReceipt} noValidate className="space-y-3 text-xs">
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">Customer Full Name *</label>
+                      <input
+                        type="text"
+                        required
+                        value={offCustomerName}
+                        onChange={(e) => setOffCustomerName(e.target.value)}
+                        placeholder="e.g. Mary Wanjiru"
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between gap-1 mb-1">
+                        <label className="block font-bold text-slate-300">Customer M-Pesa Phone *</label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPhonePickerState({
+                              isOpen: true,
+                              targetField: 'customer',
+                              initialTab: 'recent'
+                            })
+                          }
+                          className="text-[10px] font-bold text-orange-300 hover:text-orange-200 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Clock className="w-3 h-3" />
+                          <span>Recent / Saved</span>
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="tel"
+                          required
+                          value={offCustomerPhone}
+                          onFocus={() => setFocusedPhoneField('customer')}
+                          onChange={(e) => setOffCustomerPhone(e.target.value)}
+                          placeholder="07... or 2547..."
+                          className="flex-1 min-w-0 px-3 py-2 bg-slate-900 border border-slate-700 focus:border-orange-500 rounded-lg text-white font-mono focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handlePickPhoneOnlyFromContacts('customer')}
+                          title="Pick Customer Phone Number from Device Contacts"
+                          className="px-2.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0 cursor-pointer shadow-sm"
+                        >
+                          <BookUser className="w-3.5 h-3.5" />
+                          <span>Contacts</span>
+                        </button>
+                      </div>
+                      {contactPickerNotice?.field === 'customer' && (
+                        <div
+                          className={`mt-1.5 px-2.5 py-1.5 rounded-lg text-[11px] border ${
+                            contactPickerNotice.type === 'success'
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                              : contactPickerNotice.type === 'error'
+                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                                : 'bg-sky-500/15 border-sky-500/40 text-sky-200'
+                          }`}
+                        >
+                          {contactPickerNotice.message}
+                        </div>
+                      )}
+                      {focusedPhoneField === 'customer' && (
+                        <div className="mt-1.5 p-2 rounded-xl bg-slate-900/95 border border-orange-500/40 flex flex-wrap items-center gap-1.5 shadow-lg animate-fadeIn">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPhonePickerState({
+                                isOpen: true,
+                                targetField: 'customer',
+                                initialTab: 'recent'
+                              })
+                            }
+                            className="flex-1 min-w-[105px] px-2 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-[11px] font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            <Clock className="w-3 h-3" />
+                            <span>Use Recent Call</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPhonePickerState({
+                                isOpen: true,
+                                targetField: 'customer',
+                                initialTab: 'phonebook'
+                              })
+                            }
+                            className="flex-1 min-w-[115px] px-2 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-600 text-white text-[11px] font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            <BookUser className="w-3 h-3" />
+                            <span>Search Phone Book</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPhonePickerState({
+                                isOpen: true,
+                                targetField: 'customer',
+                                initialTab: 'phonebook',
+                                initialPaste: true
+                              })
+                            }
+                            className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <ClipboardPaste className="w-3 h-3" />
+                            <span>Paste</span>
+                          </button>
+                          {offCustomerPhone.trim().length >= 7 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const cPayload = {
+                                  name: offCustomerName.trim() || offCustomerPhone.trim(),
+                                  phone: offCustomerPhone.trim(),
+                                  role: 'customer' as const,
+                                  location: offLocationSelect === '__custom__' ? offCustomLocation.trim() : offLocationSelect
+                                };
+                                saveContactToPhoneBook(cPayload);
+                                saveAdminPhoneBookContactsOnServer([cPayload]);
+                                setOfflineFormFeedback({
+                                  success: true,
+                                  message: `Saved ${cPayload.name} to Neon Admin Phone Book.`
+                                });
+                              }}
+                              className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold cursor-pointer"
+                            >
+                              + Save Number
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-300 mb-1">Customer Location / Estate *</label>
+                    <select
+                      value={offLocationSelect}
+                      onChange={(e) => setOffLocationSelect(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white"
+                    >
+                      {KENYA_ESTATES.map((est) => (
+                        <option key={est} value={est}>{est}</option>
+                      ))}
+                      <option value="__custom__">Other / Custom Estate or Town</option>
+                    </select>
+                    {offLocationSelect === '__custom__' && (
+                      <input
+                        type="text"
+                        required
+                        value={offCustomLocation}
+                        onChange={(e) => setOffCustomLocation(e.target.value)}
+                        placeholder="Enter estate, road, or town..."
+                        className="w-full mt-2 px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white"
+                      />
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-300 mb-1">Appliance / Equipment Repaired *</label>
+                    <select
+                      value={offApplianceSelect}
+                      onChange={(e) => setOffApplianceSelect(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white"
+                    >
+                      {REPAIR_ITEMS.map((item) => (
+                        <option key={item.id} value={item.id}>{item.name}</option>
+                      ))}
+                      <option value="__custom__">Other / Custom Appliance or System</option>
+                    </select>
+                    {offApplianceSelect === '__custom__' && (
+                      <input
+                        type="text"
+                        required
+                        value={offCustomAppliance}
+                        onChange={(e) => setOffCustomAppliance(e.target.value)}
+                        placeholder="Enter appliance or equipment repaired..."
+                        className="w-full mt-2 px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white"
+                      />
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-300 mb-1">Repair Description &amp; Findings *</label>
+                    <textarea
+                      required
+                      rows={3}
+                      value={offRepairDesc}
+                      onChange={(e) => setOffRepairDesc(e.target.value)}
+                      placeholder="Describe fault fixed, parts replaced, and testing completed..."
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white"
+                    />
+                  </div>
+
+                  <div className="grid sm:grid-cols-2 gap-3 pt-1 border-t border-slate-700/60">
+                    <div>
+                      <label className="block font-bold text-purple-300 mb-1">Offline Technician Name *</label>
+                      <input
+                        type="text"
+                        required
+                        value={offTechName}
+                        onChange={(e) => setOffTechName(e.target.value)}
+                        placeholder="Unregistered field tech name"
+                        className="w-full px-3 py-2 bg-slate-900 border border-purple-500/40 rounded-lg text-white"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between gap-1 mb-1">
+                        <label className="block font-bold text-purple-300">Technician Phone *</label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPhonePickerState({
+                              isOpen: true,
+                              targetField: 'technician',
+                              initialTab: 'recent'
+                            })
+                          }
+                          className="text-[10px] font-bold text-purple-300 hover:text-purple-200 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Clock className="w-3 h-3" />
+                          <span>Recent / Saved</span>
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="tel"
+                          required
+                          value={offTechPhone}
+                          onFocus={() => setFocusedPhoneField('technician')}
+                          onChange={(e) => setOffTechPhone(e.target.value)}
+                          placeholder="07... or 2547..."
+                          className="flex-1 min-w-0 px-3 py-2 bg-slate-900 border border-purple-500/40 focus:border-purple-400 rounded-lg text-white font-mono focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handlePickPhoneOnlyFromContacts('technician')}
+                          title="Pick Technician Phone Number from Device Contacts"
+                          className="px-2.5 py-2 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0 cursor-pointer shadow-sm"
+                        >
+                          <BookUser className="w-3.5 h-3.5" />
+                          <span>Contacts</span>
+                        </button>
+                      </div>
+                      {contactPickerNotice?.field === 'technician' && (
+                        <div
+                          className={`mt-1.5 px-2.5 py-1.5 rounded-lg text-[11px] border ${
+                            contactPickerNotice.type === 'success'
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                              : contactPickerNotice.type === 'error'
+                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                                : 'bg-sky-500/15 border-sky-500/40 text-sky-200'
+                          }`}
+                        >
+                          {contactPickerNotice.message}
+                        </div>
+                      )}
+                      {focusedPhoneField === 'technician' && (
+                        <div className="mt-1.5 p-2 rounded-xl bg-slate-900/95 border border-purple-500/40 flex flex-wrap items-center gap-1.5 shadow-lg animate-fadeIn">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPhonePickerState({
+                                isOpen: true,
+                                targetField: 'technician',
+                                initialTab: 'recent'
+                              })
+                            }
+                            className="flex-1 min-w-[105px] px-2 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-[11px] font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            <Clock className="w-3 h-3" />
+                            <span>Use Recent Call</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPhonePickerState({
+                                isOpen: true,
+                                targetField: 'technician',
+                                initialTab: 'phonebook'
+                              })
+                            }
+                            className="flex-1 min-w-[115px] px-2 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-600 text-white text-[11px] font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            <BookUser className="w-3 h-3" />
+                            <span>Search Phone Book</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPhonePickerState({
+                                isOpen: true,
+                                targetField: 'technician',
+                                initialTab: 'phonebook',
+                                initialPaste: true
+                              })
+                            }
+                            className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <ClipboardPaste className="w-3 h-3" />
+                            <span>Paste</span>
+                          </button>
+                          {offTechPhone.trim().length >= 7 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const tPayload = {
+                                  name: offTechName.trim() || offTechPhone.trim(),
+                                  phone: offTechPhone.trim(),
+                                  role: 'technician' as const
+                                };
+                                saveContactToPhoneBook(tPayload);
+                                saveAdminPhoneBookContactsOnServer([tPayload]);
+                                setOfflineFormFeedback({
+                                  success: true,
+                                  message: `Saved ${tPayload.name} to Neon Admin Phone Book.`
+                                });
+                              }}
+                              className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold cursor-pointer"
+                            >
+                              + Save Number
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                    <div>
+                      <label className="block font-semibold text-slate-300 mb-1">Labour (KES)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={offLabourKsh}
+                        onChange={(e) => setOffLabourKsh(Number(e.target.value))}
+                        className="w-full px-2.5 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-300 mb-1">Parts (KES)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={offPartsKsh}
+                        onChange={(e) => setOffPartsKsh(Number(e.target.value))}
+                        className="w-full px-2.5 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-300 mb-1">Add-On (KES)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={offAdditionalKsh}
+                        onChange={(e) => setOffAdditionalKsh(Number(e.target.value))}
+                        className="w-full px-2.5 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-300 mb-1">Discount</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={offDiscountKsh}
+                        onChange={(e) => setOffDiscountKsh(Number(e.target.value))}
+                        className="w-full px-2.5 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-gradient-to-r from-orange-950/80 to-purple-950/80 border border-orange-500/40 flex items-center justify-between">
+                    <span className="font-bold text-orange-200 uppercase text-[11px]">Total Payable Amount:</span>
+                    <span className="font-mono text-lg font-black text-white">
+                      Ksh. {Math.max(0, (Number(offLabourKsh) || 0) + (Number(offPartsKsh) || 0) + (Number(offAdditionalKsh) || 0) - (Number(offDiscountKsh) || 0)).toLocaleString()}
+                    </span>
+                  </div>
+
+                  {(!session.adminToken || offlineNeedsAuth) && (
+                    <div className="p-3 rounded-xl bg-amber-950/70 border border-amber-500/50 space-y-2">
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-200">
+                        <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>Enter Admin Password to Authorize Receipt Creation:</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="password"
+                          value={unlockPasswordInput}
+                          onChange={(e) => setUnlockPasswordInput(e.target.value)}
+                          placeholder="Admin password..."
+                          className="flex-1 px-3 py-1.5 bg-slate-900 border border-amber-500/40 rounded-lg text-xs text-white focus:outline-none focus:border-amber-400"
+                        />
+                        <button
+                          type="button"
+                          disabled={isUnlockingAdmin}
+                          onClick={() => handleUnlockAdminSession()}
+                          className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs cursor-pointer disabled:opacity-60"
+                        >
+                          {isUnlockingAdmin ? 'Verifying...' : 'Authorize'}
+                        </button>
+                      </div>
+                      {unlockError && <p className="text-[11px] text-rose-300 font-semibold">{unlockError}</p>}
+                    </div>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={handlePreviewDraftOfflineReceipt}
+                      className="sm:flex-1 py-3 px-4 rounded-xl bg-purple-700 hover:bg-purple-600 border border-purple-400/50 text-white font-black text-xs uppercase tracking-wider shadow-md cursor-pointer flex items-center justify-center gap-2"
+                    >
+                      <Eye className="w-4 h-4 text-orange-300" />
+                      <span>View How Receipt Will Look</span>
+                    </button>
+
+                    <button
+                      type="submit"
+                      disabled={isCreatingOfflineReceipt}
+                      className="sm:flex-[1.3] py-3 px-4 rounded-xl bg-gradient-to-r from-orange-600 via-orange-500 to-purple-700 hover:from-orange-500 hover:to-purple-600 text-white font-black text-xs uppercase tracking-wider shadow-lg cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
+                    >
+                      {isCreatingOfflineReceipt ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Generating Official Receipt...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Receipt className="w-4 h-4" />
+                          <span>{!session.adminToken || offlineNeedsAuth ? 'Authorize & Generate Offline Receipt' : 'Generate Offline Receipt'}</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              {/* Issued Offline Receipts List (Right 7 cols) */}
+              <div className="lg:col-span-7 space-y-4">
+                {offlineReceipts.length === 0 ? (
+                  <div className="text-center py-14 bg-slate-800/40 rounded-2xl border border-slate-700 p-6">
+                    <Receipt className="w-12 h-12 text-orange-400/60 mx-auto mb-2" />
+                    <h4 className="text-base font-bold text-white">No Offline Technician Receipts Created Yet</h4>
+                    <p className="text-xs text-slate-400 mt-1 max-w-md mx-auto">
+                      Fill in the form on the left to record a walk-in or unregistered technician repair and send a live ZetuPay M-Pesa payment prompt directly to the customer.
+                    </p>
+                  </div>
+                ) : (
+                  offlineReceipts.map((rec) => {
+                    const liveStk = offlineStkStatus[rec.id];
+                    const waInfo = waDispatchResult[rec.receiptNumber];
+                    const isPaid = rec.paymentStatus === 'paid';
+                    const isCancelled = rec.paymentStatus === 'cancelled';
+                    const isFailed = rec.paymentStatus === 'failed';
+                    const isPendingOrProcessing = rec.paymentStatus === 'pending' || rec.paymentStatus === 'processing';
+                    const pendingAgeMs = rec.updatedAt ? Date.now() - rec.updatedAt : Infinity;
+                    const isInCooldown = isPendingOrProcessing && pendingAgeMs < 45000;
+                    const isBusy = liveStk?.state === 'sending' || liveStk?.state === 'polling' || isInCooldown;
+
+                    return (
+                      <div key={rec.id} className="bg-slate-800/90 border border-slate-700 rounded-2xl p-5 shadow-md space-y-3">
+                        <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-700/70">
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-mono text-xs font-black text-orange-300 bg-orange-500/15 border border-orange-500/40 px-2.5 py-0.5 rounded">
+                                {rec.receiptNumber}
+                              </span>
+                              <span className="text-[11px] text-slate-400">
+                                {new Date(rec.createdAt).toLocaleString()}
+                              </span>
+                            </div>
+                            <h5 className="text-sm font-bold text-white mt-1.5">
+                              {rec.customerName} · <span className="font-mono text-sky-400">{rec.customerPhone}</span>
+                            </h5>
+                            <div className="text-xs text-slate-400">
+                              {rec.customerLocation} · Appliance: <strong className="text-slate-200">{rec.applianceName}</strong>
+                            </div>
+                          </div>
+
+                          <div className="text-right space-y-1">
+                            <span className={`inline-block px-3 py-1 rounded-full text-[11px] font-black uppercase ${
+                              isPaid
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                : isCancelled
+                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                : isFailed
+                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                : isPendingOrProcessing
+                                ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                : 'bg-slate-700 text-slate-300 border border-slate-600'
+                            }`}>
+                              {rec.paymentStatus.toUpperCase()}
+                            </span>
+                            <div className="font-mono text-base font-black text-white">
+                              Ksh. {rec.totalAmountKsh.toLocaleString()}
+                            </div>
+                            {rec.transactionReference && (
+                              <div className="text-[10px] font-mono text-emerald-400">
+                                Ref: {rec.transactionReference}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid sm:grid-cols-2 gap-3 text-xs bg-slate-900/70 p-3 rounded-xl border border-slate-700/70">
+                          <div>
+                            <span className="text-slate-400 block text-[10px] uppercase font-bold">Offline Technician</span>
+                            <span className="font-bold text-white">{rec.technicianName}</span>{' '}
+                            <span className="font-mono text-purple-300">({rec.technicianPhone})</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400 block text-[10px] uppercase font-bold">Charges Breakdown</span>
+                            <span className="text-slate-200 font-mono text-[11px]">
+                              Labour {rec.labourChargeKsh.toLocaleString()} + Parts {rec.partsChargeKsh.toLocaleString()}
+                              {rec.additionalChargeKsh ? ` + Add ${rec.additionalChargeKsh.toLocaleString()}` : ''}
+                              {rec.discountKsh ? ` - Disc ${rec.discountKsh.toLocaleString()}` : ''}
+                            </span>
+                          </div>
+                          <div className="sm:col-span-2 text-slate-300">
+                            <span className="text-slate-400 font-semibold">Work Done: </span>
+                            {rec.repairDescription}
+                          </div>
+                        </div>
+
+                        {liveStk && (
+                          <div className={`p-2.5 rounded-xl text-xs font-medium border flex items-center gap-2 ${
+                            liveStk.state === 'paid'
+                              ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-200'
+                              : liveStk.state === 'cancelled'
+                              ? 'bg-amber-500/20 border-amber-500/40 text-amber-200'
+                              : liveStk.state === 'failed'
+                              ? 'bg-rose-500/20 border-rose-500/40 text-rose-200'
+                              : 'bg-sky-500/20 border-sky-500/40 text-sky-200'
+                          }`}>
+                            {(liveStk.state === 'sending' || liveStk.state === 'polling') && (
+                              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                            )}
+                            <span>{liveStk.message}</span>
+                          </div>
+                        )}
+
+                        {!liveStk && rec.lastError && (isFailed || isCancelled) && (
+                          <div className={`p-2.5 rounded-xl text-xs border ${
+                            isCancelled
+                              ? 'bg-amber-500/15 border-amber-500/30 text-amber-200'
+                              : 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+                          }`}>
+                            {isCancelled ? 'Customer Cancelled M-Pesa Prompt: ' : 'Gateway Notice: '}
+                            {rec.lastError}
+                          </div>
+                        )}
+
+                        {waInfo && !waInfo.loading && (
+                          <div className="p-2.5 rounded-xl text-xs bg-purple-950/60 border border-purple-500/40 text-purple-100 flex flex-wrap items-center justify-between gap-2">
+                            <span>
+                              {waInfo.error
+                                ? `WhatsApp error: ${waInfo.error}`
+                                : waInfo.deliveredViaApi
+                                ? `Delivered directly via WhatsApp Business Cloud API (Msg ID: ${waInfo.messageId}).`
+                                : 'WhatsApp Cloud API is not configured — use the pre-filled WhatsApp share link to send directly from WhatsApp.'}
+                            </span>
+                            {waInfo.whatsappUrl && (
+                              <a
+                                href={waInfo.whatsappUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] inline-flex items-center gap-1"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Open WhatsApp Share</span>
+                              </a>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {!isPaid && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleSendOfflineStk(rec, isFailed || isCancelled || (isPendingOrProcessing && pendingAgeMs >= 45000))}
+                              className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Smartphone className="w-3.5 h-3.5" />}
+                              <span>
+                                {liveStk?.state === 'sending'
+                                  ? 'SENDING M-PESA PROMPT...'
+                                  : isBusy
+                                  ? 'AWAITING M-PESA PIN...'
+                                  : isCancelled || isFailed || isPendingOrProcessing
+                                  ? 'RETRY M-PESA PAYMENT PROMPT'
+                                  : 'SEND M-PESA PAYMENT PROMPT'}
+                              </span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => setActiveReceiptModalData(offlineToUnifiedReceipt(rec))}
+                            className="px-3 py-2 rounded-xl bg-purple-700 hover:bg-purple-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>View Receipt</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => downloadReceiptPdf(offlineToUnifiedReceipt(rec))}
+                            className="px-3 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>PDF</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={waInfo?.loading || !session.adminToken}
+                            onClick={() => handleSendWhatsAppReceipt(rec.receiptNumber)}
+                            className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-700 text-emerald-300 border border-emerald-500/40 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            {waInfo?.loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Share2 className="w-3.5 h-3.5" />}
+                            <span>SEND RECEIPT VIA WHATSAPP</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ========================================================= */}
+        {/* NEW TAB: ADMIN RECEIPTS & PAYMENTS CENTER + AUDIT LOGS    */}
+        {/* ========================================================= */}
+        {activeTab === 'receipts_center' && (
+          <div className="space-y-6">
+            <div className="bg-gradient-to-r from-purple-950/80 via-slate-900 to-orange-950/80 border border-purple-500/40 rounded-2xl p-6 shadow-lg flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h3 className="text-xl font-black text-white flex items-center gap-2">
+                  <ClipboardList className="w-6 h-6 text-orange-400" />
+                  <span>Receipts, Price Revisions &amp; ZetuPay Center</span>
+                </h3>
+                <p className="text-xs text-slate-300 mt-1">
+                  Search, download PDFs, dispatch via WhatsApp, inspect ZetuPay STK push attempts, and audit every administrative price modification.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={loadReceiptsOverview}
+                disabled={isLoadingReceiptsOverview || !session.adminToken}
+                className="px-4 py-2 rounded-xl bg-purple-700 hover:bg-purple-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingReceiptsOverview ? 'animate-spin' : ''}`} />
+                <span>Refresh Center</span>
+              </button>
+            </div>
+
+            {receiptsOverviewError && (
+              <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-200 text-xs">
+                {receiptsOverviewError}
+              </div>
+            )}
+
+            {/* Sub-tab switcher */}
+            <div className="flex flex-wrap items-center gap-2">
+              {[
+                { key: 'receipts', label: `All Unified Receipts (${unifiedReceipts.length})` },
+                { key: 'adjustments', label: `Price Adjustments (${priceAdjustmentsList.length})` },
+                { key: 'payments', label: `ZetuPay STK History (${paymentHistoryList.length})` },
+                { key: 'audit', label: `Admin Audit Log (${auditLogsList.length})` }
+              ].map((st) => (
+                <button
+                  key={st.key}
+                  type="button"
+                  onClick={() => setReceiptCenterSubTab(st.key as any)}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold cursor-pointer transition-all ${
+                    receiptCenterSubTab === st.key
+                      ? 'bg-orange-600 text-white shadow-md'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700'
+                  }`}
+                >
+                  {st.label}
+                </button>
+              ))}
+            </div>
+
+            {receiptCenterSubTab === 'receipts' && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center gap-3 bg-slate-800/70 p-4 rounded-2xl border border-slate-700">
+                  <div className="relative flex-1 min-w-[220px]">
+                    <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input
+                      type="text"
+                      value={receiptSearch}
+                      onChange={(e) => setReceiptSearch(e.target.value)}
+                      placeholder="Search receipt #, customer, phone, technician, appliance, or M-Pesa ref..."
+                      className="w-full pl-10 pr-4 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white"
+                    />
+                  </div>
+                  <select
+                    value={receiptSourceFilter}
+                    onChange={(e) => setReceiptSourceFilter(e.target.value)}
+                    className="px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white"
+                  >
+                    <option value="all">All Sources</option>
+                    <option value="platform_booking">Platform Bookings</option>
+                    <option value="offline_technician">Offline Technicians</option>
+                    <option value="supplemental_charge">Supplemental Charges</option>
+                  </select>
+                  <select
+                    value={receiptStatusFilter}
+                    onChange={(e) => setReceiptStatusFilter(e.target.value)}
+                    className="px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white"
+                  >
+                    <option value="all">All Statuses</option>
+                    <option value="paid">Paid</option>
+                    <option value="pending">Pending</option>
+                    <option value="processing">Processing</option>
+                    <option value="unpaid">Unpaid</option>
+                    <option value="cancelled">Cancelled</option>
+                    <option value="failed">Failed</option>
+                  </select>
+                </div>
+
+                <div className="space-y-3">
+                  {unifiedReceipts
+                    .filter((r) => {
+                      const matchesSource = receiptSourceFilter === 'all' || r.source === receiptSourceFilter;
+                      const matchesStatus = receiptStatusFilter === 'all' || r.paymentStatus === receiptStatusFilter;
+                      const q = receiptSearch.trim().toLowerCase();
+                      const matchesQ =
+                        !q ||
+                        r.receiptNumber.toLowerCase().includes(q) ||
+                        r.customerName.toLowerCase().includes(q) ||
+                        r.customerPhone.toLowerCase().includes(q) ||
+                        r.technicianName.toLowerCase().includes(q) ||
+                        r.applianceName.toLowerCase().includes(q) ||
+                        (r.transactionReference || '').toLowerCase().includes(q);
+                      return matchesSource && matchesStatus && matchesQ;
+                    })
+                    .map((r) => {
+                      const waInfo = waDispatchResult[r.receiptNumber];
+                      return (
+                        <div key={`${r.source}-${r.id}-${r.receiptNumber}`} className="bg-slate-800/90 border border-slate-700 rounded-2xl p-4 flex flex-col gap-3">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-mono text-xs font-black text-orange-300 bg-orange-500/15 px-2 py-0.5 rounded border border-orange-500/30">
+                                  {r.receiptNumber}
+                                </span>
+                                <span className="px-2 py-0.5 rounded bg-purple-500/20 text-purple-200 text-[10px] font-bold uppercase">
+                                  {r.source.replace('_', ' ')}
+                                </span>
+                                <span className="text-[11px] text-slate-400">
+                                  {new Date(r.paidAt || r.createdAt).toLocaleString()}
+                                </span>
+                              </div>
+                              <div className="text-sm font-bold text-white mt-1">
+                                {r.customerName} ({r.customerPhone}) — <span className="text-orange-200">{r.applianceName}</span>
+                              </div>
+                              <div className="text-xs text-slate-400">
+                                Tech: {r.technicianName} ({r.technicianPhone}) · {r.customerLocation}
+                              </div>
+                            </div>
+
+                            <div className="text-right">
+                              <div className="font-mono text-base font-black text-white">
+                                Ksh. {r.totalAmountKsh.toLocaleString()}
+                              </div>
+                              <span className={`inline-block mt-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                                r.paymentStatus === 'paid'
+                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                  : r.paymentStatus === 'failed'
+                                  ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                  : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                              }`}>
+                                {r.paymentStatus}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setActiveReceiptModalData(r)}
+                              className="px-3 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>View</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => downloadReceiptPdf(r)}
+                              className="px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Download PDF</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={waInfo?.loading || !session.adminToken}
+                              onClick={() => handleSendWhatsAppReceipt(r.receiptNumber)}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              <Share2 className="w-3.5 h-3.5" />
+                              <span>Send WhatsApp</span>
+                            </button>
+                            {waInfo?.whatsappUrl && (
+                              <a
+                                href={waInfo.whatsappUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-3 py-1.5 rounded-lg bg-slate-900 border border-emerald-500/40 text-emerald-300 text-xs font-bold inline-flex items-center gap-1"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                <span>Open WhatsApp Link</span>
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
+            {receiptCenterSubTab === 'adjustments' && (
+              <div className="space-y-3">
+                {priceAdjustmentsList.length === 0 ? (
+                  <div className="text-center py-12 bg-slate-800/50 rounded-2xl border border-slate-700 text-xs text-slate-400">
+                    No administrative job price adjustments recorded yet.
+                  </div>
+                ) : (
+                  priceAdjustmentsList.map((adj) => (
+                    <div key={adj.id} className="bg-slate-800/90 border border-slate-700 rounded-2xl p-4 text-xs space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-bold text-orange-300">{adj.bookingId}</span>
+                          <span className="px-2 py-0.5 rounded bg-purple-500/20 text-purple-200 uppercase text-[10px] font-bold">
+                            {adj.adjustmentType.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                        <span className="text-slate-400">
+                          {new Date(adj.adjustedAt).toLocaleString()} · By <strong>{adj.adjustedBy}</strong>
+                        </span>
+                      </div>
+                      <div className="text-slate-200">
+                        Original: <strong className="font-mono">Ksh. {adj.originalPriceKsh.toLocaleString()}</strong> → Revised: <strong className="font-mono text-emerald-300">Ksh. {adj.revisedPriceKsh.toLocaleString()}</strong>
+                      </div>
+                      <div className="text-orange-200">Reason: {adj.reason}</div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {receiptCenterSubTab === 'payments' && (
+              <div className="bg-slate-800/90 border border-slate-700 rounded-2xl overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs text-slate-300">
+                    <thead className="bg-slate-950 text-slate-400 uppercase text-[10px]">
+                      <tr>
+                        <th className="py-3 px-4">Reference</th>
+                        <th className="py-3 px-4">Type</th>
+                        <th className="py-3 px-4">Phone</th>
+                        <th className="py-3 px-4">Amount</th>
+                        <th className="py-3 px-4">Status</th>
+                        <th className="py-3 px-4">M-Pesa / Wave Code</th>
+                        <th className="py-3 px-4">Date</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-700/60">
+                      {paymentHistoryList.map((p) => (
+                        <tr key={p.reference}>
+                          <td className="py-3 px-4 font-mono text-amber-300 font-bold">{p.reference}</td>
+                          <td className="py-3 px-4 uppercase text-[10px] font-bold">{p.type}</td>
+                          <td className="py-3 px-4 font-mono">{p.phone}</td>
+                          <td className="py-3 px-4 font-mono font-bold text-white">Ksh. {Number(p.amountKsh || 0).toLocaleString()}</td>
+                          <td className="py-3 px-4 uppercase font-bold text-[10px]">{p.status}</td>
+                          <td className="py-3 px-4 font-mono text-emerald-300">{p.confirmationCode || p.paymentKey || '-'}</td>
+                          <td className="py-3 px-4 text-slate-400">{new Date(p.createdAt).toLocaleString()}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {receiptCenterSubTab === 'audit' && (
+              <div className="space-y-2.5">
+                {auditLogsList.length === 0 ? (
+                  <div className="text-center py-12 bg-slate-800/50 rounded-2xl border border-slate-700 text-xs text-slate-400">
+                    No administrative audit entries recorded yet.
+                  </div>
+                ) : (
+                  auditLogsList.map((log) => (
+                    <div key={log.id} className="bg-slate-800/90 border border-slate-700 rounded-xl p-3.5 text-xs flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="px-2 py-0.5 rounded bg-orange-500/20 text-orange-300 font-mono text-[10px] font-bold uppercase mr-2">
+                          {log.action.replace(/_/g, ' ')}
+                        </span>
+                        <span className="text-white font-medium">{log.summary}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 font-mono">
+                        {log.actorName} · {new Date(log.createdAt).toLocaleString()}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -1057,7 +2918,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                               <span>{u.name}</span>
                             </td>
                             <td className="py-3.5 px-4 font-mono font-bold text-sky-400">
-                              <a href={`tel:${u.phone}`} className="hover:underline">
+                              <a
+                                href={`tel:${u.phone}`}
+                                onClick={() =>
+                                  recordRecentCallOrDial({
+                                    name: u.name,
+                                    phone: u.phone,
+                                    role: u.role === 'technician' ? 'technician' : 'customer',
+                                    location: u.location,
+                                    sourceLabel: `Dialed · Session`
+                                  })
+                                }
+                                className="hover:underline"
+                              >
                                 {u.phone || 'Blank Phone'}
                               </a>
                             </td>
@@ -1177,7 +3050,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 <BadgeCheck className="w-12 h-12 text-slate-600 mx-auto mb-2" />
                 <h4 className="text-base font-bold text-white">No Completed Jobs Archived Yet</h4>
                 <p className="text-xs text-slate-400 mt-1">
-                  Once technicians mark work complete, they will appear here with full 85/15 disbursement audits and 30-day warranty tracking.
+                  Once technicians mark work complete, they will appear here with full 85/15 earnings split audits and 30-day warranty tracking.
                 </p>
               </div>
             ) : (
@@ -1228,13 +3101,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         </div>
 
                         <div className="p-3 bg-emerald-950/40 rounded-xl border border-emerald-500/30">
-                          <span className="text-emerald-400 block text-[10px] uppercase font-bold">M-Pesa 85/15 Disbursement</span>
+                          <span className="text-emerald-400 block text-[10px] uppercase font-bold">ZetuPay 85/15 Split</span>
                           <div className="flex justify-between items-center text-white font-bold mt-1">
                             <span>Total Paid:</span>
                             <span className="font-mono">Ksh. {(b.paidAmountKsh || b.estimatedTotalKsh || 0).toLocaleString()}</span>
                           </div>
                           <div className="flex justify-between items-center text-emerald-400 text-[11px] mt-0.5">
-                            <span>85% Technician Transfer:</span>
+                            <span>85% Technician Share:</span>
                             <span className="font-mono font-bold">Ksh. {techPayout.toLocaleString()}</span>
                           </div>
                           <div className="flex justify-between items-center text-slate-400 text-[11px]">
@@ -1268,14 +3141,38 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 />
               </div>
 
-              <button
-                type="button"
-                onClick={() => setIsAddTechModalOpen(true)}
-                className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 text-white text-xs font-bold shadow-md cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Add New Technician</span>
-              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                {/* Admin Quick Toggle for Free vs Paid Registration */}
+                <button
+                  type="button"
+                  disabled={isTogglingFreeReg}
+                  onClick={() => handleToggleFreeRegistration(pricing.allowFreeTechnicianRegistration === false)}
+                  className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer transition-all border shadow-sm ${
+                    pricing.allowFreeTechnicianRegistration !== false
+                      ? 'bg-purple-900/60 border-purple-500 text-purple-200 hover:bg-purple-800/80'
+                      : 'bg-amber-900/60 border-amber-500 text-amber-200 hover:bg-amber-800/80'
+                  }`}
+                  title="Click to toggle technician onboarding mode between Free Entry and Paid Registration"
+                >
+                  {isTogglingFreeReg ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    Reg Mode: {pricing.allowFreeTechnicianRegistration !== false ? 'Free Direct Pass (Active)' : 'Paid Only (Ksh. 150)'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsAddTechModalOpen(true)}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 text-white text-xs font-bold shadow-md cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Add New Technician</span>
+                </button>
+              </div>
             </div>
 
             {/* Direct Pass Pending Approvals Alert Banner */}
@@ -1600,7 +3497,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                             {c.name}
                           </td>
                           <td className="py-3.5 px-4 font-mono text-sky-400">
-                            <a href={`tel:${c.phone}`} className="hover:underline">
+                            <a
+                              href={`tel:${c.phone}`}
+                              onClick={() =>
+                                recordRecentCallOrDial({
+                                  name: c.name,
+                                  phone: c.phone,
+                                  role: 'customer',
+                                  location: c.estate,
+                                  sourceLabel: `Dialed · Customer`
+                                })
+                              }
+                              className="hover:underline"
+                            >
                               {c.phone}
                             </a>
                           </td>
@@ -1756,6 +3665,65 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </div>
                 )}
 
+                {/* ADMIN TOGGLE FOR FREE VS. PAID TECHNICIAN REGISTRATION */}
+                <div className="p-5 bg-gradient-to-r from-purple-950/70 via-slate-900 to-indigo-950/70 rounded-2xl border-2 border-purple-500/70 shadow-lg flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                  <div className="space-y-1.5 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-black uppercase tracking-wider text-purple-300 flex items-center gap-1.5">
+                        <Sparkles className="w-4 h-4 text-purple-400" />
+                        <span>Technician Registration Onboarding Pathway</span>
+                      </span>
+                      <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider ${
+                        pricing.allowFreeTechnicianRegistration !== false
+                          ? 'bg-purple-600 text-white shadow-xs'
+                          : 'bg-amber-600 text-white shadow-xs'
+                      }`}>
+                        {pricing.allowFreeTechnicianRegistration !== false ? 'FREE ENTRY ENABLED' : 'PAID REGISTRATION ENFORCED'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      {pricing.allowFreeTechnicianRegistration !== false ? (
+                        <span>
+                          <strong>Free Entry is currently ACTIVE:</strong> New technicians can register freely via the bright purple <strong className="text-purple-300">"TECHNICIAN DIRECT PASS"</strong> button with zero upfront fees. They submit their National ID and profile details for admin approval.
+                        </span>
+                      ) : (
+                        <span>
+                          <strong>Free Entry is currently DISABLED:</strong> The free direct pass pathway is blocked across the platform. New technicians are required to use the paid pathway (Ksh. {pricing.technicianRegPriceKsh ?? 150} via ZetuPay M-Pesa STK Push). Once paid, their profile is automatically processed, activated, and added to the directory.
+                        </span>
+                      )}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-3 shrink-0 self-stretch sm:self-auto justify-end">
+                    <button
+                      type="button"
+                      disabled={isTogglingFreeReg}
+                      onClick={() => handleToggleFreeRegistration(pricing.allowFreeTechnicianRegistration === false)}
+                      className={`w-full sm:w-auto py-2.5 px-5 rounded-xl font-black text-xs cursor-pointer flex items-center justify-center gap-2 transition-all shadow-md ${
+                        pricing.allowFreeTechnicianRegistration !== false
+                          ? 'bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-700 hover:to-orange-700 text-white'
+                          : 'bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white'
+                      }`}
+                    >
+                      {isTogglingFreeReg ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          <span>Updating Server Database...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="w-4 h-4" />
+                          <span>
+                            {pricing.allowFreeTechnicianRegistration !== false
+                              ? 'Switch to Paid-Only Mode'
+                              : 'Enable Free Direct Pass'}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   <div className="bg-slate-900/80 p-4 rounded-xl border border-slate-700">
                     <label className="block text-xs font-bold text-slate-300 uppercase mb-1">
@@ -1874,6 +3842,44 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       </div>
                     </div>
                   ))}
+                </div>
+              </div>
+
+              {/* Secure Admin System Reset / Wipe Test Data Card */}
+              <div className="p-6 bg-gradient-to-br from-red-950/40 via-slate-900 to-rose-950/40 border-2 border-red-600/40 rounded-2xl shadow-lg space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-red-600/20 border border-red-500/40 flex items-center justify-center text-red-400 shrink-0 mt-0.5">
+                      <AlertTriangle className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h4 className="text-sm font-black text-white uppercase tracking-wider flex items-center gap-2">
+                        <span>Admin System Reset / Wipe Test Data</span>
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-red-600/30 text-red-300 border border-red-500/40">
+                          Double-Confirmed
+                        </span>
+                      </h4>
+                      <p className="text-xs text-slate-300 mt-1 max-w-2xl leading-relaxed">
+                        Safely purge all test customer bookings, service repair orders, invoice logs, test transactions, and payout history back to KES 0.00.
+                        <strong className="text-emerald-400 block mt-1">
+                          ✓ Strictly PRESERVES all approved technician accounts, customer credentials, admin privileges, and media configurations.
+                        </strong>
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetConfirmationInput('');
+                      setResetStatusResult(null);
+                      setIsResetModalOpen(true);
+                    }}
+                    className="px-5 py-3 rounded-xl bg-gradient-to-r from-red-600 to-rose-700 hover:from-red-500 hover:to-rose-600 text-white font-bold text-xs shadow-lg shadow-red-950/50 flex items-center justify-center gap-2 cursor-pointer transition-all shrink-0"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Wipe Test Records...</span>
+                  </button>
                 </div>
               </div>
 
@@ -2044,7 +4050,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <div className="flex flex-wrap gap-1.5">
                       {[
                         'High-priority repair booking alert posted in your area.',
-                        'Customer payment received! 85% share disbursed to your registered M-Pesa.',
+                        'Customer payment confirmed! 85% share credited to your technician earnings ledger.',
                         'Monthly Membership Pass reminder: please verify your active credentials.',
                         'Central Dispatch notice: ensure safety test equipment is calibrated.'
                       ].map((tmpl, idx) => (
@@ -2245,7 +4251,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                           </p>
 
                           <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1">
-                            <span>Provider: <strong className="text-slate-300">{log.gateway === 'africas_talking' ? "Africa's Talking" : "Safaricom B2C SMS"}</strong></span>
+                            <span>Provider: <strong className="text-slate-300">{log.gateway === 'africas_talking' ? "Africa's Talking" : "SMS Dispatch"}</strong></span>
                             <span>{new Date(log.sentAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</span>
                           </div>
                         </div>
@@ -2273,13 +4279,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </div>
                   <div>
                     <h3 className="text-lg font-black text-white flex items-center gap-2">
-                      <span>85/15 Single-Technician Automated Payout Ledger</span>
+                      <span>85/15 Single-Technician Earnings Ledger</span>
                       <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                        Strict Single-Tech Payout
+                        Strict Single-Tech Ledger
                       </span>
                     </h3>
                     <p className="text-xs text-slate-300 mt-0.5">
-                      Audited Safaricom M-Pesa B2C / Pesapal disbursements. Funds are routed exclusively to the one assigned technician.
+                      Audited ZetuPay M-Pesa STK Push settlements. Earnings are credited exclusively to the one assigned technician.
                     </p>
                   </div>
                 </div>
@@ -2304,9 +4310,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               <div className="flex items-center gap-3 max-w-2xl">
                 <ShieldCheck className="w-8 h-8 text-emerald-400 shrink-0" />
                 <div>
-                  <h5 className="font-bold text-white">Automated Split Rule: 85% Technician / 15% Platform Commission</h5>
+                  <h5 className="font-bold text-white">Commission Split Rule: 85% Technician / 15% Platform Commission</h5>
                   <p className="text-slate-300 text-[11px] mt-0.5">
-                    Upon customer M-Pesa PIN authorization, 85% is disbursed immediately to the specific technician's registered M-Pesa account via B2C. 15% is retained for the 30-day workmanship warranty escrow.
+                    Upon ZetuPay M-Pesa PIN authorization, 85% is credited immediately to the assigned technician's isolated earnings ledger. 15% is retained for the 30-day workmanship warranty escrow.
                   </p>
                 </div>
               </div>
@@ -2389,7 +4395,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       {/* Assigned Single Technician */}
                       <div className="bg-slate-900/80 p-3 rounded-xl border border-slate-700/80 space-y-1">
                         <span className="text-[10px] text-slate-400 uppercase font-bold block">
-                          Disbursed To (Single Tech)
+                          Credited To (Single Tech)
                         </span>
                         <div className="font-bold text-white text-sm">{p.technicianName}</div>
                         <div className="font-mono text-sky-400 flex items-center gap-1">
@@ -2417,13 +4423,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       {/* Technician 85% Share */}
                       <div className="bg-emerald-950/40 p-3 rounded-xl border border-emerald-500/40 space-y-1">
                         <span className="text-[10px] text-emerald-400 uppercase font-bold block">
-                          Tech 85% Disbursed
+                          Tech 85% Share
                         </span>
                         <div className="text-lg font-black text-emerald-400 font-mono">
                           Ksh. {p.technicianShare85Ksh.toLocaleString()}
                         </div>
                         <div className="text-[10px] text-emerald-300">
-                          Direct to M-Pesa B2C
+                          ZetuPay M-Pesa Ledger
                         </div>
                       </div>
 
@@ -2654,6 +4660,405 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             <AdminMediaStudio isModal={true} onClose={() => setIsMediaModalOpen(false)} />
           </div>
         </div>
+      )}
+
+      {/* Double-Confirmation Modal: Admin System Reset / Wipe Test Data */}
+      {isResetModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/85 backdrop-blur-md overflow-y-auto animate-fadeIn">
+          <div className="relative w-full max-w-lg bg-slate-900 border-2 border-red-500/80 rounded-3xl shadow-2xl overflow-hidden p-6 text-white space-y-5">
+            {/* Modal Header */}
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-red-600/20 border border-red-500/50 flex items-center justify-center text-red-400">
+                  <AlertTriangle className="w-7 h-7" />
+                </div>
+                <div>
+                  <h3 className="text-base sm:text-lg font-black text-white flex items-center gap-2">
+                    <span>Reset System Test Data</span>
+                  </h3>
+                  <p className="text-xs text-red-300 font-medium">
+                    Permanent Purge of Test Transactions &amp; Bookings
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={isResettingSystem}
+                onClick={() => {
+                  if (!isResettingSystem) {
+                    setIsResetModalOpen(false);
+                    setResetConfirmationInput('');
+                    setResetStatusResult(null);
+                  }
+                }}
+                className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Status / Feedback Banner */}
+            {resetStatusResult && (
+              <div className={`p-4 rounded-xl text-xs font-semibold flex items-start gap-2.5 ${
+                resetStatusResult.success
+                  ? 'bg-emerald-500/20 border border-emerald-500/50 text-emerald-300'
+                  : 'bg-rose-500/20 border border-rose-500/50 text-rose-300'
+              }`}>
+                {resetStatusResult.success ? (
+                  <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                )}
+                <div className="leading-relaxed">{resetStatusResult.message}</div>
+              </div>
+            )}
+
+            {/* Scope Breakdown */}
+            <div className="space-y-3 text-xs">
+              <div className="p-3 bg-red-950/40 rounded-xl border border-red-500/30 space-y-1.5">
+                <span className="font-bold text-red-300 uppercase text-[11px] block">
+                  What will be TRUNCATED / DELETED:
+                </span>
+                <ul className="text-slate-300 space-y-1 list-disc list-inside">
+                  <li>All test customer bookings &amp; service orders</li>
+                  <li>All test invoices, receipts &amp; ZetuPay test transactions</li>
+                  <li>All technician payout ledger records</li>
+                  <li>All in-app test chat messages &amp; SMS dispatch logs</li>
+                  <li>All revenue stats &amp; earnings counters reset to KES 0.00</li>
+                </ul>
+              </div>
+
+              <div className="p-3 bg-emerald-950/30 rounded-xl border border-emerald-500/30 space-y-1.5">
+                <span className="font-bold text-emerald-300 uppercase text-[11px] block">
+                  What will be STRICTLY PRESERVED:
+                </span>
+                <ul className="text-slate-300 space-y-1 list-disc list-inside">
+                  <li>ALL registered &amp; approved technician profiles &amp; IDs</li>
+                  <li>ALL customer user profiles &amp; login credentials</li>
+                  <li>Admin master password &amp; system permissions</li>
+                  <li>System pricing configurations &amp; media showcases</li>
+                </ul>
+              </div>
+            </div>
+
+            {/* Double Confirmation Input */}
+            <div className="space-y-2 pt-1">
+              <label className="block text-xs font-bold text-slate-200">
+                To confirm, type <span className="text-red-400 font-mono tracking-widest bg-red-950/60 px-1.5 py-0.5 rounded border border-red-500/40">RESET</span> in capital letters below:
+              </label>
+              <input
+                type="text"
+                autoFocus
+                disabled={isResettingSystem}
+                value={resetConfirmationInput}
+                onChange={(e) => setResetConfirmationInput(e.target.value)}
+                placeholder="Type RESET"
+                className="w-full px-4 py-2.5 bg-slate-950 border-2 border-red-500/50 rounded-xl font-mono text-center tracking-widest text-base font-black text-white focus:outline-none focus:border-red-400 uppercase"
+              />
+            </div>
+
+            {/* Modal Actions */}
+            <div className="pt-2 flex flex-col sm:flex-row items-center justify-end gap-3">
+              <button
+                type="button"
+                disabled={isResettingSystem}
+                onClick={() => {
+                  setIsResetModalOpen(false);
+                  setResetConfirmationInput('');
+                  setResetStatusResult(null);
+                }}
+                className="w-full sm:w-auto px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-xl border border-slate-700 transition-all cursor-pointer"
+              >
+                Cancel &amp; Keep Test Data
+              </button>
+
+              <button
+                type="button"
+                disabled={resetConfirmationInput.trim().toUpperCase() !== 'RESET' || isResettingSystem}
+                onClick={handleExecuteSystemReset}
+                className={`w-full sm:w-auto px-5 py-2.5 font-black text-xs rounded-xl shadow-lg flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                  resetConfirmationInput.trim().toUpperCase() === 'RESET' && !isResettingSystem
+                    ? 'bg-gradient-to-r from-red-600 via-rose-600 to-red-700 hover:from-red-500 hover:to-rose-500 text-white shadow-red-950/60'
+                    : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-60'
+                }`}
+              >
+                {isResettingSystem ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span>Wiping System Test Data...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-4 h-4" />
+                    <span>Confirm Wipe All Test Data</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Price Adjustment Modal (EDIT PRICE) */}
+      {editingPriceBooking && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/85 backdrop-blur-md overflow-y-auto">
+          <div className="relative w-full max-w-xl bg-slate-900 border-2 border-orange-500/60 rounded-3xl shadow-2xl overflow-hidden text-white">
+            <div className="bg-gradient-to-r from-orange-600 to-purple-800 px-6 py-4 flex items-center justify-between">
+              <div>
+                <div className="text-[10px] font-black uppercase tracking-widest text-orange-200">
+                  Admin Price Control · Job #{editingPriceBooking.id}
+                </div>
+                <h3 className="text-lg font-black text-white">
+                  Adjust Job Price &amp; Notify Customer
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingPriceBooking(null)}
+                className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSavePriceAdjustment} className="p-6 space-y-4 text-xs">
+              <div className="grid sm:grid-cols-2 gap-3 p-3.5 rounded-2xl bg-slate-800/80 border border-slate-700">
+                <div>
+                  <span className="text-[10px] text-slate-400 uppercase font-bold block">Customer &amp; Service</span>
+                  <div className="font-bold text-white">{editingPriceBooking.customerName}</div>
+                  <div className="text-slate-300 mt-0.5">
+                    {editingPriceBooking.items?.map(i => i.itemName).join(', ') || 'Appliance Repair'}
+                  </div>
+                </div>
+                <div>
+                  <span className="text-[10px] text-slate-400 uppercase font-bold block">Assigned Tech &amp; Original Quote</span>
+                  <div className="font-bold text-white">{editingPriceBooking.technicianName}</div>
+                  <div className="font-mono text-orange-300 font-bold mt-0.5">
+                    Original: Ksh. {(editingPriceBooking.originalEstimatedTotalKsh || editingPriceBooking.estimatedTotalKsh || 0).toLocaleString()}
+                  </div>
+                </div>
+              </div>
+
+              {editingPriceBooking.paymentStatus === 'paid' ? (
+                <div className="space-y-3">
+                  <div className="p-3 rounded-xl bg-amber-950/60 border border-amber-500/40 text-amber-200">
+                    <strong>Paid Invoice Protection:</strong> This job already has a verified payment of{' '}
+                    <strong className="font-mono">Ksh. {(editingPriceBooking.paidAmountKsh || editingPriceBooking.estimatedTotalKsh).toLocaleString()}</strong>.
+                    Record an itemized supplemental charge or refund below without overwriting the original settled amount.
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAdjMode('additional_charge')}
+                      className={`py-2 px-3 rounded-xl font-bold border cursor-pointer ${
+                        adjMode !== 'refund'
+                          ? 'bg-orange-600 text-white border-orange-400'
+                          : 'bg-slate-800 text-slate-300 border-slate-700'
+                      }`}
+                    >
+                      + Record Additional Charge
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAdjMode('refund')}
+                      className={`py-2 px-3 rounded-xl font-bold border cursor-pointer ${
+                        adjMode === 'refund'
+                          ? 'bg-purple-700 text-white border-purple-400'
+                          : 'bg-slate-800 text-slate-300 border-slate-700'
+                      }`}
+                    >
+                      - Record Refund Adjustment
+                    </button>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-200 mb-1">
+                      {adjMode === 'refund' ? 'Refund Amount (KES) *' : 'Additional Charge Amount (KES) *'}
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      required
+                      value={adjAdditionalKsh}
+                      onChange={(e) => setAdjAdditionalKsh(Number(e.target.value))}
+                      className="w-full px-3 py-2.5 bg-slate-950 border border-slate-700 rounded-xl font-mono text-base font-bold text-white"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">Additional (KES)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={adjAdditionalKsh}
+                        onChange={(e) => {
+                          const addVal = Math.max(0, Number(e.target.value) || 0);
+                          const orig = editingPriceBooking.originalEstimatedTotalKsh || editingPriceBooking.estimatedTotalKsh || 0;
+                          setAdjAdditionalKsh(addVal);
+                          setAdjNewPriceKsh(Math.max(1, orig + addVal - adjDiscountKsh));
+                        }}
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">Discount (KES)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={adjDiscountKsh}
+                        onChange={(e) => {
+                          const discVal = Math.max(0, Number(e.target.value) || 0);
+                          const orig = editingPriceBooking.originalEstimatedTotalKsh || editingPriceBooking.estimatedTotalKsh || 0;
+                          setAdjDiscountKsh(discVal);
+                          setAdjNewPriceKsh(Math.max(1, orig + adjAdditionalKsh - discVal));
+                        }}
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-orange-300 mb-1">Final Price (KES) *</label>
+                      <input
+                        type="number"
+                        min={1}
+                        required
+                        value={adjNewPriceKsh}
+                        onChange={(e) => setAdjNewPriceKsh(Number(e.target.value))}
+                        className="w-full px-3 py-2 bg-slate-950 border border-orange-500/60 rounded-xl font-mono font-black text-white"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block font-bold text-slate-200 mb-1">
+                  Mandatory Reason for Price Change *
+                </label>
+                <textarea
+                  rows={2}
+                  required
+                  value={adjReason}
+                  onChange={(e) => setAdjReason(e.target.value)}
+                  placeholder="e.g. Compressor relay & starter replacement parts plus extra brazing labour"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white"
+                />
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-800/70 border border-slate-700 space-y-2">
+                <div className="text-[11px] font-bold text-slate-300 uppercase">Customer Notification Channels:</div>
+                <div className="flex flex-wrap gap-4">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" checked={adjNotifyWebsite} onChange={(e) => setAdjNotifyWebsite(e.target.checked)} />
+                    <span>Website Notice</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" checked={adjNotifySms} onChange={(e) => setAdjNotifySms(e.target.checked)} />
+                    <span>SMS Alert Log</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" checked={adjNotifyWhatsapp} onChange={(e) => setAdjNotifyWhatsapp(e.target.checked)} />
+                    <span>WhatsApp Link</span>
+                  </label>
+                </div>
+              </div>
+
+              {priceAdjFeedback && (
+                <div className={`p-3 rounded-xl border space-y-2 ${
+                  priceAdjFeedback.success
+                    ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-200'
+                    : 'bg-rose-500/20 border-rose-500/40 text-rose-200'
+                }`}>
+                  <div>{priceAdjFeedback.message}</div>
+                  {priceAdjFeedback.whatsappUrl && (
+                    <a
+                      href={priceAdjFeedback.whatsappUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>Notify Customer via WhatsApp</span>
+                    </a>
+                  )}
+                </div>
+              )}
+
+              <div className="pt-2 flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={() => setEditingPriceBooking(null)}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingPriceAdj || !session.adminToken}
+                  className="px-5 py-2 bg-gradient-to-r from-orange-600 to-purple-700 hover:from-orange-500 hover:to-purple-600 text-white font-black rounded-xl cursor-pointer disabled:opacity-50"
+                >
+                  {isSavingPriceAdj ? 'Saving Adjustment...' : 'Confirm & Save Revised Price'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Branded Chalk Orange & Purple Receipt Modal */}
+      {activeReceiptModalData && (
+        <ReceiptCardModal
+          receipt={activeReceiptModalData}
+          isOpen={true}
+          onClose={() => setActiveReceiptModalData(null)}
+        />
+      )}
+
+      {/* Admin Phone Book & Recent Call Picker Modal */}
+      {phonePickerState && phonePickerState.isOpen && (
+        <PhoneBookPickerModal
+          isOpen={true}
+          initialTab={phonePickerState.initialTab}
+          initialPaste={phonePickerState.initialPaste}
+          targetField={phonePickerState.targetField}
+          customers={customers}
+          technicians={technicians}
+          bookings={bookings}
+          offlineReceipts={offlineReceipts}
+          smsLogs={smsLogs}
+          loggedInUsers={loggedInUsers}
+          onSelectContact={({ name, phone, location }) => {
+            const formattedPhone = formatKenyanMpesaPhone(phone) || phone;
+            if (phonePickerState.targetField === 'customer') {
+              setOffCustomerPhone(formattedPhone);
+              if (name && name !== phone) {
+                setOffCustomerName(name);
+              }
+              if (location) {
+                const matchedEstate = KENYA_ESTATES.find(
+                  (est) => est.toLowerCase() === location.toLowerCase()
+                );
+                if (matchedEstate) {
+                  setOffLocationSelect(matchedEstate);
+                } else {
+                  setOffLocationSelect('__custom__');
+                  setOffCustomLocation(location);
+                }
+              }
+            } else {
+              setOffTechPhone(formattedPhone);
+              if (name && name !== phone) {
+                setOffTechName(name);
+              }
+            }
+            setFocusedPhoneField(null);
+          }}
+          onClose={() => setPhonePickerState(null)}
+        />
       )}
 
     </div>

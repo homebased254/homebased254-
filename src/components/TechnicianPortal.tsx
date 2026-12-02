@@ -29,18 +29,22 @@ import {
   Bell,
   Briefcase,
   Inbox,
-  Navigation
+  Navigation,
+  Receipt,
+  Search,
+  Loader2,
+  Smartphone
 } from 'lucide-react';
 import {
   SessionPass,
   Booking,
   Technician,
   AdminMessage,
+  PayoutLedgerEntry,
   BUSINESS_NAME,
   OFFICE_PHONE,
   OFFICE_PHONE_DISPLAY
 } from '../types';
-import { TECHNICIANS_DATA } from '../data/technicians';
 import {
   getStoredBookings,
   updateBookingStatus,
@@ -58,7 +62,10 @@ import {
   fetchTechnicianMessages,
   sendAdminMessage,
   phonesMatch,
-  validatePassWithServer
+  validatePassWithServer,
+  fetchTechnicianPayoutLedger,
+  getStoredTechnicianPayouts,
+  isFreeTechnicianRegEnabled
 } from '../utils/session';
 import { TechnicianRegistrationFlow } from './TechnicianRegistrationFlow';
 import { LiveTechnicianLocationMap } from './LiveTechnicianLocationMap';
@@ -113,11 +120,46 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
     }
   }, [isAdmin, isTechMemberActive]);
   const [isOnDuty, setIsOnDuty] = useState(true);
-  const [technicianProfile] = useState<Technician>(TECHNICIANS_DATA[0]);
+  const [technicianProfile] = useState<Technician>(() => {
+    const all = getStoredTechnicians();
+    const matched = all.find(t =>
+      (session.phone && t.phone && t.phone.replace(/\D/g, '').endsWith(session.phone.replace(/\D/g, '').slice(-9))) ||
+      (session.name && t.name && t.name.toLowerCase() === session.name.toLowerCase())
+    );
+    if (matched) return matched;
+    return {
+      id: session.transactionId || 'tech-session',
+      name: session.technicianProfile?.name || session.name || 'Certified Technician',
+      photoUrl: '/assets/images/tech_electrical_wiring_1791787974895.jpg',
+      roleTitle: 'Certified Field Technician',
+      specialties: ['electrical', 'refrigeration', 'appliances', 'pumps'],
+      licenseType: 'Verified Specialist',
+      licenseNumber: 'EPRA/HB/VERIFIED',
+      experienceYears: session.technicianProfile?.yearsOfExperience || 5,
+      rating: 4.9,
+      reviewsCount: 0,
+      location: session.technicianProfile?.location || 'Kenya',
+      estate: session.technicianProfile?.location || 'Countrywide',
+      distanceKm: 0,
+      etaMinutes: 20,
+      isOnline: true,
+      inspectionFeeKsh: 1500,
+      hourlyRateKsh: 1200,
+      phone: session.technicianProfile?.phone || session.phone || '',
+      tools: ['Digital Multimeter', 'Diagnostic Probes', 'Safety Hand Tools'],
+      badges: ['Verified Technician'],
+      recentJobs: [],
+      bio: 'Verified technical specialist operating on Home Based Services.',
+      isMonthlyMember: Boolean(session.isMonthlyMember),
+      isVisibleToCustomers: true
+    };
+  });
   const isBlocked = isTechnicianBlocked(session.phone);
 
-  // Tab State: 'assigned_jobs' | 'open_jobs' | 'messages' | 'portfolio'
-  const [techTab, setTechTab] = useState<'assigned_jobs' | 'open_jobs' | 'messages' | 'portfolio'>('assigned_jobs');
+  // Tab State: 'assigned_jobs' | 'open_jobs' | 'payouts' | 'messages' | 'portfolio'
+  const [techTab, setTechTab] = useState<'assigned_jobs' | 'open_jobs' | 'payouts' | 'messages' | 'portfolio'>('assigned_jobs');
+  const [myPayouts, setMyPayouts] = useState<PayoutLedgerEntry[]>(() => getStoredTechnicianPayouts());
+  const [payoutSearch, setPayoutSearch] = useState('');
 
   // Open marketplace jobs and messages
   const [openMarketplaceJobs, setOpenMarketplaceJobs] = useState<Booking[]>([]);
@@ -125,6 +167,8 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
   const [replyText, setReplyText] = useState('');
   const [isSendingReply, setIsSendingReply] = useState(false);
   const [claimSuccessMsg, setClaimSuccessMsg] = useState('');
+  const [completingJobId, setCompletingJobId] = useState<string | null>(null);
+  const [completionAlert, setCompletionAlert] = useState<string | null>(null);
 
   // Portfolio testimony photos for technician
   const [portfolioPhotos, setPortfolioPhotos] = useState<string[]>(() => {
@@ -173,6 +217,12 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
     setOpenMarketplaceJobs(open);
     const techMsgs = await fetchTechnicianMessages(session.phone || 'tech-1', session.phone);
     setMessages(techMsgs);
+
+    // Isolated Technician Payout Ledger query:
+    const storedTechs = getStoredTechnicians();
+    const prof = storedTechs.find(t => phonesMatch(t.phone, session.phone) || (t.name && session.name && t.name.toLowerCase() === session.name.toLowerCase()));
+    const isolatedPayouts = await fetchTechnicianPayoutLedger(prof?.id, session.phone, session.name);
+    setMyPayouts(isolatedPayouts);
   };
 
   // Live cross-device real-time sync with SSE and 2.5-second polling fallback
@@ -208,9 +258,19 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
 
   // Job Completion Trigger: Immediately alerts customer's phone to enter M-Pesa PIN
   const handleCompleteJob = async (bookingId: string) => {
-    await completeMarketplaceJob(bookingId);
-    handleUpdateStatus(bookingId, 'completed');
-    await syncTechnicianData();
+    setCompletingJobId(bookingId);
+    try {
+      const completed = await completeMarketplaceJob(bookingId);
+      handleUpdateStatus(bookingId, 'completed');
+      await syncTechnicianData();
+      const phoneDisplay = completed?.customerPhone || 'customer phone';
+      setCompletionAlert(`Job #${bookingId} marked Complete! ZetuPay M-Pesa STK Push payment prompt sent to ${phoneDisplay}. Your 85% earnings share will be recorded once confirmed.`);
+      setTimeout(() => setCompletionAlert(null), 8000);
+    } catch (err) {
+      console.warn('Error completing job:', err);
+    } finally {
+      setCompletingJobId(null);
+    }
   };
 
   // Send reply message to admin / central dispatch
@@ -254,6 +314,12 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
     (b.technicianId === 'unassigned' || !b.technicianId || b.status === 'requested') &&
     b.status !== 'completed'
   );
+
+  // TECHNICIAN PAYOUT LEDGER ISOLATION:
+  // Aggregates strictly personal earnings (85% technician share, 15% platform commission)
+  const totalEarned85 = myPayouts.reduce((acc, p) => acc + (p.technicianShare85Ksh || 0), 0);
+  const totalPlatform15 = myPayouts.reduce((acc, p) => acc + (p.platformFee15Ksh || 0), 0);
+  const totalGrossRevenue = myPayouts.reduce((acc, p) => acc + (p.totalAmountKsh || 0), 0);
 
   // Check if technician is blocked by admin
   if (isBlocked) {
@@ -328,6 +394,7 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
           setShowRegistrationForm(false);
         }}
         isDirectPass={Boolean(session.is_direct_pass)}
+        isFreeRegistrationEnabled={isFreeTechnicianRegEnabled()}
       />
     );
   }
@@ -500,12 +567,12 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
           </div>
         </div>
 
-        {/* 4 Navigation Tabs */}
+        {/* 5 Navigation Tabs */}
         <div className="flex items-center gap-2 border-b border-slate-200 pb-3 mb-6 overflow-x-auto">
           <button
             type="button"
             onClick={() => setTechTab('assigned_jobs')}
-            className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer transition-all ${
+            className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer transition-all whitespace-nowrap ${
               techTab === 'assigned_jobs'
                 ? 'bg-emerald-600 text-white shadow-md'
                 : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
@@ -521,7 +588,7 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
           <button
             type="button"
             onClick={() => setTechTab('open_jobs')}
-            className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer transition-all ${
+            className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer transition-all whitespace-nowrap ${
               techTab === 'open_jobs'
                 ? 'bg-amber-600 text-white shadow-md'
                 : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
@@ -536,8 +603,24 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
 
           <button
             type="button"
+            onClick={() => setTechTab('payouts')}
+            className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer transition-all whitespace-nowrap ${
+              techTab === 'payouts'
+                ? 'bg-emerald-700 text-white shadow-md'
+                : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
+            }`}
+          >
+            <DollarSign className="w-4 h-4" />
+            <span>My Earnings &amp; Payouts</span>
+            <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-100 text-emerald-900 font-mono font-bold">
+              Ksh. {totalEarned85.toLocaleString()}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setTechTab('messages')}
-            className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer transition-all ${
+            className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer transition-all whitespace-nowrap ${
               techTab === 'messages'
                 ? 'bg-sky-600 text-white shadow-md'
                 : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
@@ -553,7 +636,7 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
           <button
             type="button"
             onClick={() => setTechTab('portfolio')}
-            className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer transition-all ${
+            className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer transition-all whitespace-nowrap ${
               techTab === 'portfolio'
                 ? 'bg-purple-600 text-white shadow-md'
                 : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
@@ -580,6 +663,13 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
                 </p>
               </div>
             </div>
+
+            {completionAlert && (
+              <div className="p-4 bg-emerald-900/90 border-2 border-emerald-400 rounded-2xl text-emerald-100 text-xs font-semibold flex items-center gap-3 animate-fadeIn shadow-lg">
+                <Smartphone className="w-5 h-5 text-emerald-300 animate-pulse shrink-0" />
+                <span className="leading-relaxed">{completionAlert}</span>
+              </div>
+            )}
 
             {myAssignedJobs.length === 0 ? (
               <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-3">
@@ -722,12 +812,22 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
 
                         <button
                           type="button"
+                          disabled={completingJobId === booking.id}
                           onClick={() => handleCompleteJob(booking.id)}
-                          className="py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl transition-colors cursor-pointer shadow-md shadow-emerald-600/20 flex items-center gap-1.5"
-                          title="Marks job completed and triggers instant M-Pesa PIN prompt modal on customer's phone"
+                          className="py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl transition-colors cursor-pointer shadow-md shadow-emerald-600/20 flex items-center gap-1.5 disabled:opacity-60"
+                          title="Marks job completed and triggers automated M-Pesa STK Push prompt to customer's phone"
                         >
-                          <CheckCircle2 className="w-4 h-4" />
-                          <span>Mark Job Completed (Prompt Customer PIN)</span>
+                          {completingJobId === booking.id ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>Triggering STK Push Prompt...</span>
+                            </>
+                          ) : (
+                            <>
+                              <CheckCircle2 className="w-4 h-4" />
+                              <span>Mark Job Completed (Prompt Customer PIN)</span>
+                            </>
+                          )}
                         </button>
                       </div>
                     </div>
@@ -824,7 +924,224 @@ export const TechnicianPortal: React.FC<TechnicianPortalProps> = ({
           </div>
         )}
 
-        {/* TAB 3: ADMIN MESSAGING SUITE */}
+        {/* TAB 3: PERSONAL EARNINGS & PAYOUT LEDGER (ISOLATED STRICTLY FOR LOGGED-IN TECHNICIAN) */}
+        {techTab === 'payouts' && (
+          <div className="space-y-6">
+            {/* Header & Isolation Banner */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-lg font-bold text-slate-900 tracking-tight flex items-center gap-2">
+                      <DollarSign className="w-5 h-5 text-emerald-600" />
+                      <span>My Personal Earnings &amp; Payout Ledger</span>
+                    </h2>
+                    <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 border border-emerald-300">
+                      Isolated &amp; Confidential
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Filtered strictly for <strong className="text-slate-800">{session.name}</strong> ({session.phone}). Other technicians' financial records and platform-wide ledgers are strictly hidden.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 self-start sm:self-auto">
+                  <span className="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-mono font-bold">
+                    Split Ratio: 85% Tech / 15% Platform
+                  </span>
+                </div>
+              </div>
+
+              {/* 4 Summary Stat Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2">
+                <div className="p-4 bg-emerald-50 rounded-xl border border-emerald-200">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-emerald-800 uppercase tracking-wider">
+                      Your 85% Net Earnings
+                    </span>
+                    <DollarSign className="w-4 h-4 text-emerald-700" />
+                  </div>
+                  <div className="mt-2 text-2xl font-black text-emerald-950 font-mono">
+                    Ksh. {totalEarned85.toLocaleString()}
+                  </div>
+                  <p className="text-[10px] text-emerald-700 font-medium mt-1">
+                    Technician account: {session.phone}
+                  </p>
+                </div>
+
+                <div className="p-4 bg-slate-50 rounded-xl border border-slate-200">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider">
+                      15% Platform Fee
+                    </span>
+                    <Receipt className="w-4 h-4 text-slate-500" />
+                  </div>
+                  <div className="mt-2 text-2xl font-black text-slate-900 font-mono">
+                    Ksh. {totalPlatform15.toLocaleString()}
+                  </div>
+                  <p className="text-[10px] text-slate-500 font-medium mt-1">
+                    Covers customer dispatch &amp; server warranty
+                  </p>
+                </div>
+
+                <div className="p-4 bg-blue-50 rounded-xl border border-blue-200">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-blue-800 uppercase tracking-wider">
+                      Total Gross Serviced
+                    </span>
+                    <TrendingUp className="w-4 h-4 text-blue-700" />
+                  </div>
+                  <div className="mt-2 text-2xl font-black text-blue-950 font-mono">
+                    Ksh. {totalGrossRevenue.toLocaleString()}
+                  </div>
+                  <p className="text-[10px] text-blue-700 font-medium mt-1">
+                    Combined total from your jobs
+                  </p>
+                </div>
+
+                <div className="p-4 bg-purple-50 rounded-xl border border-purple-200">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-purple-800 uppercase tracking-wider">
+                      Paid Completed Jobs
+                    </span>
+                    <CheckCircle2 className="w-4 h-4 text-purple-700" />
+                  </div>
+                  <div className="mt-2 text-2xl font-black text-purple-950 font-mono">
+                    {myPayouts.length} <span className="text-sm font-semibold text-purple-700">Jobs</span>
+                  </div>
+                  <p className="text-[10px] text-purple-700 font-medium mt-1">
+                    Reconciled &amp; verified records
+                  </p>
+                </div>
+              </div>
+
+              {/* Search & Filter Bar */}
+              <div className="pt-2">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={payoutSearch}
+                    onChange={(e) => setPayoutSearch(e.target.value)}
+                    placeholder="Search personal payouts by Booking ID, customer name, M-Pesa reference, or equipment..."
+                    className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white transition-all"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Payouts Table / Cards */}
+            {(() => {
+              const filtered = myPayouts.filter(p => {
+                if (!payoutSearch.trim()) return true;
+                const q = payoutSearch.toLowerCase();
+                return (
+                  p.bookingId?.toLowerCase().includes(q) ||
+                  p.customerName?.toLowerCase().includes(q) ||
+                  p.customerPhone?.toLowerCase().includes(q) ||
+                  p.itemSummary?.toLowerCase().includes(q) ||
+                  p.transactionReference?.toLowerCase().includes(q)
+                );
+              });
+
+              if (filtered.length === 0) {
+                return (
+                  <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-3">
+                    <DollarSign className="w-12 h-12 text-emerald-600 mx-auto" />
+                    <h3 className="text-base font-bold text-slate-900">
+                      {payoutSearch ? 'No Matching Payout Records' : 'No Personal Payout Records Yet'}
+                    </h3>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
+                      {payoutSearch
+                        ? 'Try clearing your search query to see all your personal completed payouts.'
+                        : 'As soon as you complete assigned jobs or claim open jobs and the customer confirms ZetuPay M-Pesa payment, your 85% technician earnings share will be recorded here.'}
+                    </p>
+                    {payoutSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setPayoutSearch('')}
+                        className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer"
+                      >
+                        Clear Search Filter
+                      </button>
+                    )}
+                  </div>
+                );
+              }
+
+              return (
+                <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
+                  <div className="p-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+                    <span className="font-bold text-slate-700">
+                      Showing {filtered.length} of {myPayouts.length} personal transactions
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      Credited for {session.phone}
+                    </span>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-100/70 text-slate-600 uppercase font-mono text-[10px] tracking-wider border-b border-slate-200">
+                        <tr>
+                          <th className="py-3 px-4">Ref / Booking</th>
+                          <th className="py-3 px-4">Customer &amp; Equipment</th>
+                          <th className="py-3 px-4 text-right">Gross Total</th>
+                          <th className="py-3 px-4 text-right text-emerald-700">Your 85% Share</th>
+                          <th className="py-3 px-4 text-right text-slate-500">15% Platform</th>
+                          <th className="py-3 px-4">Payment Ref</th>
+                          <th className="py-3 px-4">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filtered.map((item) => (
+                          <tr key={item.id} className="hover:bg-slate-50/70 transition-colors">
+                            <td className="py-3.5 px-4 font-mono font-bold text-slate-900">
+                              <div>{item.bookingId}</div>
+                              <div className="text-[10px] text-slate-400 font-sans font-normal">
+                                {new Date(item.disbursedAt).toLocaleDateString()} {new Date(item.disbursedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <div className="font-bold text-slate-900">{item.customerName}</div>
+                              <div className="text-[11px] text-slate-500">{item.customerPhone}</div>
+                              <div className="text-[11px] text-slate-600 font-medium mt-0.5 line-clamp-1">{item.itemSummary}</div>
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-900">
+                              Ksh. {item.totalAmountKsh?.toLocaleString()}
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono font-black text-emerald-700 bg-emerald-50/40">
+                              Ksh. {item.technicianShare85Ksh?.toLocaleString()}
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono text-slate-500 text-[11px]">
+                              Ksh. {item.platformFee15Ksh?.toLocaleString()}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <div className="font-mono text-[11px] font-bold text-slate-800">
+                                {item.transactionReference}
+                              </div>
+                              <div className="text-[10px] text-slate-400 uppercase">
+                                {item.payoutChannel === 'mpesa_stk' ? 'M-Pesa STK' : 'ZetuPay M-Pesa'}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 border border-emerald-300">
+                                <CheckCircle2 className="w-3 h-3" />
+                                <span>{item.payoutStatus || 'Completed'}</span>
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        )}
+
+        {/* TAB 4: ADMIN MESSAGING SUITE */}
         {techTab === 'messages' && (
           <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-6">
             <div>

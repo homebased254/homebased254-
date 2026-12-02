@@ -1,32 +1,22 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ShieldCheck,
   CheckCircle2,
-  Clock,
-  Sparkles,
   X,
   ArrowRight,
   Loader2,
-  Lock,
-  CreditCard,
-  User,
-  Hammer,
   Smartphone,
-  Check
+  RefreshCw,
+  AlertCircle
 } from 'lucide-react';
-import { UserRole, SessionPass, BUSINESS_NAME, OFFICE_PHONE_DISPLAY } from '../types';
+import { UserRole, SessionPass } from '../types';
 import {
   createActiveSession,
   saveSession,
-  findActivePassByPhone,
-  validatePassWithServer,
-  ActivePassLookupResult,
-  LOGIN_PASS_PRICE_KSH,
   PASS_DURATION_MS,
-  getStoredTechnicians,
-  phonesMatch
+  getStoredTechnicians
 } from '../utils/session';
-import { submitPesapalOrder, checkPesapalStatus } from '../utils/pesapalClient';
+import { initiateZetuPayPayment, checkZetuPayStatus } from '../utils/zetupayClient';
 
 interface PaymentModalProps {
   isOpen: boolean;
@@ -34,6 +24,7 @@ interface PaymentModalProps {
   defaultRole: UserRole;
   onPaymentSuccess: (session: SessionPass) => void;
   onOpenDirectPass?: () => void;
+  isFreeRegistrationEnabled?: boolean;
 }
 
 export const PaymentModal: React.FC<PaymentModalProps> = ({
@@ -42,233 +33,203 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   defaultRole,
   onPaymentSuccess,
   onOpenDirectPass,
+  isFreeRegistrationEnabled = true,
 }) => {
-  const [role, setRole] = useState<UserRole>(defaultRole);
+  const resolveRole = (r: UserRole | string): UserRole =>
+    r === 'technician' ? 'technician' : 'customer';
+
+  const [role, setRole] = useState<UserRole>(() => resolveRole(defaultRole));
   const [phone, setPhone] = useState('');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
-  const [activePassFound, setActivePassFound] = useState<ActivePassLookupResult | null>(null);
 
   // 24-hour login pass fee: Ksh. 50
   const LOGIN_FEE_KSH = 50;
 
-  const [paymentStep, setPaymentStep] = useState<'details' | 'processing' | 'success'>('details');
-  const [orderTrackingId, setOrderTrackingId] = useState('');
+  const [paymentStep, setPaymentStep] = useState<'details' | 'awaiting_pin' | 'success'>('details');
+  const [paymentReference, setPaymentReference] = useState('');
+  const [paymentKey, setPaymentKey] = useState('');
   const [confirmationCode, setConfirmationCode] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
   const [validationError, setValidationError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isCheckingStatus, setIsCheckingStatus] = useState(false);
 
-  // Auto-detect if phone has an active unexpired pass across local store and persistent database
-  React.useEffect(() => {
-    let isCurrent = true;
-    if (phone.trim().length >= 7) {
-      // 1. Fast local check
-      const localMatch = findActivePassByPhone(phone, role);
-      if (localMatch) {
-        setActivePassFound(localMatch);
-        if (localMatch.name && !name) {
-          setName(localMatch.name);
-        }
-      }
-
-      // 2. Primary database validation
-      validatePassWithServer(phone, role).then(serverMatch => {
-        if (!isCurrent) return;
-        if (serverMatch) {
-          setActivePassFound(serverMatch);
-          if (serverMatch.name && !name) {
-            setName(serverMatch.name);
-          }
-        } else if (!localMatch) {
-          setActivePassFound(null);
-        }
-      }).catch(() => {});
-    } else {
-      setActivePassFound(null);
+  // Strictly synchronize role & reset transient modal state when opened
+  useEffect(() => {
+    if (isOpen) {
+      setRole(resolveRole(defaultRole));
+      setValidationError('');
+      setStatusMessage('');
+      setPaymentKey('');
+      setIsSubmitting(false);
+      setPaymentStep('details');
     }
+  }, [isOpen, defaultRole]);
+
+  // Poll ZetuPay payment confirmation (DB + ZetuPay status API) while awaiting customer M-Pesa PIN authorization
+  useEffect(() => {
+    if (paymentStep !== 'awaiting_pin' || !paymentReference) return;
+
+    let mounted = true;
+    const interval = setInterval(async () => {
+      try {
+        const res = await checkZetuPayStatus(paymentReference, paymentKey);
+        if (!mounted) return;
+        if (res.paid || res.status === 'paid') {
+          clearInterval(interval);
+          const code = res.confirmationCode || res.receiptNumber || paymentReference;
+          setConfirmationCode(code);
+          finishSuccess(paymentReference, code, res.activeUntil);
+        } else if (res.status === 'failed' || res.status === 'cancelled') {
+          clearInterval(interval);
+          setValidationError(res.message || 'M-Pesa payment was cancelled or failed. Please try again.');
+          setPaymentStep('details');
+        }
+      } catch {
+        // Keep polling silently
+      }
+    }, 3000);
 
     return () => {
-      isCurrent = false;
+      mounted = false;
+      clearInterval(interval);
     };
-  }, [phone, role]);
-
-  const handleEnterWithActivePass = () => {
-    if (!activePassFound) return;
-    const isTech = role === 'technician' || activePassFound.role === 'technician';
-    const isMember = Boolean(activePassFound.isMonthlyMember || isTech);
-
-    const allTechs = getStoredTechnicians();
-    const matchedTech = activePassFound.technician || allTechs.find(t => phonesMatch(t.phone, activePassFound.phone || phone));
-
-    const techProf = matchedTech
-      ? {
-          name: matchedTech.name,
-          phone: matchedTech.phone,
-          email: 'technician@homebased.co.ke',
-          location: matchedTech.estate || 'Countrywide',
-          yearsOfExperience: matchedTech.experienceYears || 5,
-          repairableItemIds: matchedTech.repairableItemIds || ['fridge-domestic', 'distribution-board'],
-          portfolioPhotos: matchedTech.portfolioPhotos,
-          isMonthlyMember: true,
-          memberExpiresAt: activePassFound.activeUntil,
-          registeredAt: matchedTech.registeredAt || Date.now()
-        }
-      : undefined;
-
-    const restoredSession: SessionPass = {
-      role: isTech ? 'technician' : role,
-      name: activePassFound.name || name || (role === 'customer' ? 'Customer' : 'Technician'),
-      phone: activePassFound.phone || phone,
-      activeUntil: activePassFound.activeUntil,
-      paidAt: Date.now() - 3600000,
-      transactionId: 'ACTIVE-' + Math.random().toString(36).substring(2, 8).toUpperCase(),
-      active: true,
-      amountPaidKsh: 0,
-      paymentGateway: 'pesapal',
-      isMonthlyMember: isMember,
-      technicianProfile: techProf
-    };
-    saveSession(restoredSession);
-    onPaymentSuccess(restoredSession);
-    onClose();
-  };
+  }, [paymentStep, paymentReference, paymentKey]);
 
   if (!isOpen) return null;
 
-  const handleStartPesapalPayment = async (channel: 'mpesa' | 'card' | 'airtel' = 'mpesa') => {
-    if (activePassFound) {
-      handleEnterWithActivePass();
-      return;
-    }
+  const isValidMobileInput = (raw: string): boolean => {
+    const d = raw.replace(/\D/g, '');
+    if (d.startsWith('2540') && d.length === 13) return /^2540[71]\d{8}$/.test(d);
+    if (d.startsWith('254') && d.length === 12) return /^254[71]\d{8}$/.test(d);
+    if ((d.startsWith('07') || d.startsWith('01')) && d.length === 10) return true;
+    if ((d.startsWith('7') || d.startsWith('1')) && d.length === 9) return true;
+    return false;
+  };
 
+  const handleStartZetuPayStk = async () => {
+    if (isSubmitting) return;
     if (!name.trim()) {
-      setValidationError('Please enter your full name to proceed with Pesapal.');
+      setValidationError('Please enter your full name to proceed.');
       return;
     }
-    if (!phone.trim()) {
-      setValidationError('Please enter your phone number for M-Pesa / Pesapal.');
+    if (!isValidMobileInput(phone)) {
+      setValidationError('Please enter a valid Kenyan mobile phone number (e.g. 0712345678, 0112345678, or +254712345678).');
       return;
     }
     setValidationError('');
-
-    setPaymentStep('processing');
-    setStatusMessage(
-      channel === 'mpesa'
-        ? `Connecting to Pesapal M-Pesa Gateway (Ksh. ${LOGIN_FEE_KSH})...`
-        : `Opening Pesapal Secure Card Processing (Ksh. ${LOGIN_FEE_KSH})...`
-    );
+    setIsSubmitting(true);
 
     try {
-      const cleanPhone = phone.replace(/[^0-9]/g, '');
-      const userEmail = email.trim() || `${cleanPhone || 'customer'}@homebased.co.ke`;
-      const purpose = role === 'customer'
-        ? '24-Hour Customer Login Pass'
-        : '24-Hour Technician Login Pass';
+      const targetRole: UserRole = role === 'technician' ? 'technician' : 'customer';
+      const cleanRef = `PASS-${targetRole.toUpperCase()}-${Date.now()}`;
+      setPaymentReference(cleanRef);
 
-      // 1. Submit Order to Pesapal API v3
-      const orderRes = await submitPesapalOrder({
-        amountKsh: LOGIN_FEE_KSH,
-        description: purpose,
-        customerName: name.trim(),
-        phone: cleanPhone,
-        email: userEmail,
-        role,
-        customId: `PASS-${role}-${Date.now()}`
+      const cleanPhone = phone.trim();
+      const initRes = await initiateZetuPayPayment({
+        type: 'pass',
+        phoneNumber: cleanPhone,
+        amount: LOGIN_FEE_KSH,
+        reference: cleanRef,
+        role: targetRole,
+        name: name.trim(),
+        metadata: {
+          email: email.trim() || undefined
+        }
       });
 
-      const currentTrackingId = orderRes.orderTrackingId;
-      setOrderTrackingId(currentTrackingId);
-
-      // If real Pesapal order with redirectUrl, open Pesapal checkout!
-      if (!orderRes.isSimulated && orderRes.redirectUrl) {
-        setStatusMessage('Redirecting to official Pesapal checkout (M-Pesa, Airtel, Card)...');
-        sessionStorage.setItem('pending_pesapal_pass', JSON.stringify({
-          orderTrackingId: currentTrackingId,
-          merchantReference: orderRes.merchantReference,
-          role,
-          phone: cleanPhone,
-          name: name.trim(),
-          email: userEmail,
-          channel,
-          createdAt: Date.now()
-        }));
-
-        window.location.href = orderRes.redirectUrl;
+      if (!initRes.success) {
+        setValidationError(initRes.error || initRes.message || 'Unable to send M-Pesa STK Push. Please check your phone number and try again.');
         return;
       }
 
-      // Simulated / instant confirmation fallback
-      setStatusMessage('Confirming M-Pesa authorization and activating 24-hour pass...');
-      const statusRes = await checkPesapalStatus(currentTrackingId);
-      const code = statusRes.confirmationCode || `QHX${Math.floor(1000000 + Math.random() * 9000000)}`;
-      setConfirmationCode(code);
+      setPaymentKey(initRes.paymentKey || '');
+      setStatusMessage(
+        initRes.message || `Check your phone (${cleanPhone}) to approve the payment and enter your M-Pesa PIN for Ksh. ${LOGIN_FEE_KSH}.`
+      );
+      setPaymentStep('awaiting_pin');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
-      finishSuccess(currentTrackingId, code, userEmail, channel);
-
-    } catch (err: any) {
-      console.error('Pesapal payment error:', err);
-      const simTrackingId = 'pesa-' + Math.random().toString(36).substring(2, 9).toUpperCase();
-      const simCode = 'QHX' + Math.floor(1000000 + Math.random() * 9000000);
-      setOrderTrackingId(simTrackingId);
-      setConfirmationCode(simCode);
-      finishSuccess(simTrackingId, simCode, email || 'customer@pesapal.com', channel);
+  const handleManualStatusCheck = async () => {
+    if (!paymentReference) return;
+    setIsCheckingStatus(true);
+    try {
+      const res = await checkZetuPayStatus(paymentReference, paymentKey);
+      if (res.paid || res.status === 'paid') {
+        const code = res.confirmationCode || res.receiptNumber || paymentReference;
+        setConfirmationCode(code);
+        finishSuccess(paymentReference, code, res.activeUntil);
+      } else if (res.status === 'failed' || res.status === 'cancelled') {
+        setValidationError(res.message || 'Payment failed or was cancelled.');
+        setPaymentStep('details');
+      } else {
+        setStatusMessage(res.message || 'Still waiting for M-Pesa PIN authorization on your phone...');
+      }
+    } finally {
+      setIsCheckingStatus(false);
     }
   };
 
   const finishSuccess = (
-    trackingId: string,
+    ref: string,
     code: string,
-    payerEmail: string,
-    channel: 'mpesa' | 'card' | 'airtel'
+    serverActiveUntil?: number
   ) => {
     setPaymentStep('success');
+    const targetRole: UserRole = role === 'technician' ? 'technician' : 'customer';
 
     setTimeout(() => {
       const newSession = createActiveSession(
-        role,
+        targetRole,
         phone,
-        name.trim() || (role === 'customer' ? 'Customer' : 'Technician')
+        name.trim() || (targetRole === 'customer' ? 'Customer' : 'Technician')
       );
-      newSession.transactionId = code || trackingId;
-      newSession.paymentGateway = 'pesapal';
-      newSession.pesapalOrderTrackingId = trackingId;
-      newSession.pesapalConfirmationCode = code;
-      newSession.paymentChannel = channel;
+      newSession.role = targetRole;
+      newSession.transactionId = code || ref;
+      newSession.paymentGateway = 'zetupay';
+      newSession.zetupayReference = ref;
+      newSession.zetupayConfirmationCode = code;
+      newSession.paymentChannel = 'mpesa';
       newSession.amountPaidKsh = LOGIN_FEE_KSH;
-      newSession.activeUntil = Date.now() + PASS_DURATION_MS;
+      newSession.activeUntil = serverActiveUntil || (Date.now() + PASS_DURATION_MS);
 
-      const isTech = role === 'technician';
-      const allTechs = getStoredTechnicians();
-      const cleanPhone = phone.replace(/\D/g, '');
-      const existingTech = allTechs.find(t => cleanPhone && t.phone.replace(/\D/g, '').includes(cleanPhone));
-      const hasMember = Boolean(existingTech?.isMonthlyMember || (existingTech?.memberExpiresAt && existingTech.memberExpiresAt > Date.now()));
+      if (targetRole === 'technician') {
+        const allTechs = getStoredTechnicians();
+        const cleanPhone = phone.replace(/\D/g, '').slice(-9);
+        const existingTech = allTechs.find(t => cleanPhone && t.phone.replace(/\D/g, '').endsWith(cleanPhone));
+        const hasMember = Boolean(existingTech?.isMonthlyMember || (existingTech?.memberExpiresAt && existingTech.memberExpiresAt > Date.now()));
 
-      if (isTech && (hasMember || existingTech)) {
-        newSession.isMonthlyMember = true;
-        if (existingTech?.memberExpiresAt && existingTech.memberExpiresAt > newSession.activeUntil) {
-          newSession.activeUntil = existingTech.memberExpiresAt;
+        if (hasMember || existingTech) {
+          newSession.isMonthlyMember = true;
+          if (existingTech?.memberExpiresAt && existingTech.memberExpiresAt > newSession.activeUntil) {
+            newSession.activeUntil = existingTech.memberExpiresAt;
+          }
+          if (existingTech) {
+            newSession.technicianProfile = {
+              name: existingTech.name,
+              phone: existingTech.phone,
+              email: 'technician@homebased.co.ke',
+              location: existingTech.estate || 'Countrywide',
+              yearsOfExperience: existingTech.experienceYears || 5,
+              repairableItemIds: existingTech.repairableItemIds || ['fridge-domestic', 'distribution-board'],
+              portfolioPhotos: existingTech.portfolioPhotos,
+              isMonthlyMember: true,
+              memberExpiresAt: newSession.activeUntil,
+              registeredAt: existingTech.registeredAt || Date.now()
+            };
+          }
         }
-        if (existingTech) {
-          newSession.technicianProfile = {
-            name: existingTech.name,
-            phone: existingTech.phone,
-            email: 'technician@homebased.co.ke',
-            location: existingTech.estate || 'Countrywide',
-            yearsOfExperience: existingTech.experienceYears || 5,
-            repairableItemIds: existingTech.repairableItemIds || ['fridge-domestic', 'distribution-board'],
-            portfolioPhotos: existingTech.portfolioPhotos,
-            isMonthlyMember: true,
-            memberExpiresAt: newSession.activeUntil,
-            registeredAt: existingTech.registeredAt || Date.now()
-          };
-        }
-        saveSession(newSession);
       }
 
+      saveSession(newSession);
       onPaymentSuccess(newSession);
       onClose();
       setPaymentStep('details');
-    }, 1100);
+    }, 900);
   };
 
   return (
@@ -291,42 +252,14 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
               <div className="text-center">
                 <div className="inline-flex items-center gap-2 px-3 py-1 bg-emerald-50 border border-emerald-200 rounded-full text-xs font-semibold text-emerald-800 mb-2">
                   <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Ksh. {LOGIN_FEE_KSH} · Pesapal (M-Pesa, Airtel & Cards) · 24h Pass</span>
+                  <span>Ksh. {LOGIN_FEE_KSH} · ZetuPay M-Pesa STK Push · 24h Pass</span>
                 </div>
                 <h3 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
-                  {role === 'customer' ? '1. Log In as Customer' : '2. Log In as Technician'}
+                  {role === 'customer' ? 'Customer Entry · Activate 24h Pass' : 'Technician Log In'}
                 </h3>
                 <p className="text-xs sm:text-sm text-slate-600 mt-1">
-                  Pay with Pesapal (<span className="font-extrabold text-slate-900 font-mono">Ksh. {LOGIN_FEE_KSH}</span> via M-Pesa or Card) to activate your account for <strong className="text-slate-900">24 hours</strong>.
+                  Pay <span className="font-extrabold text-slate-900 font-mono">Ksh. {LOGIN_FEE_KSH}</span> via instant M-Pesa STK Push to activate your access for <strong className="text-slate-900">24 hours</strong>.
                 </p>
-              </div>
-
-              {/* Role Switcher Tabs */}
-              <div className="grid grid-cols-2 p-1.5 bg-slate-100 rounded-xl gap-1">
-                <button
-                  type="button"
-                  onClick={() => setRole('customer')}
-                  className={`py-2.5 text-xs font-black rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-                    role === 'customer'
-                      ? 'bg-emerald-600 text-white shadow-sm'
-                      : 'text-slate-700 hover:text-slate-900 bg-transparent'
-                  }`}
-                >
-                  <User className="w-3.5 h-3.5" />
-                  <span>Customer Pass (Ksh. 50)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRole('technician')}
-                  className={`py-2.5 text-xs font-black rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-                    role === 'technician'
-                      ? 'bg-teal-700 text-white shadow-sm'
-                      : 'text-slate-700 hover:text-slate-900 bg-transparent'
-                  }`}
-                >
-                  <Hammer className="w-3.5 h-3.5" />
-                  <span>Technician Pass (Ksh. 50)</span>
-                </button>
               </div>
 
               {/* Access Note */}
@@ -335,13 +268,13 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                   <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
                   <span>
                     {role === 'customer'
-                      ? 'Immediate Access for Customers:'
-                      : 'Immediate Access for Technicians:'}
+                      ? 'Customer Dashboard Access via M-Pesa:'
+                      : 'Technician Workspace Access:'}
                   </span>
                 </div>
                 {role === 'customer' ? (
                   <p className="text-slate-600 text-[11px] leading-relaxed">
-                    Unlocks direct equipment diagnostic booking, appliance selection, and live standby certified technician dispatch.
+                    Complete the M-Pesa STK Push payment prompt on your phone to unlock the Customer Repair Dashboard and match with active certified technicians across all 47 counties.
                   </p>
                 ) : (
                   <p className="text-slate-600 text-[11px] leading-relaxed">
@@ -350,8 +283,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                 )}
               </div>
 
-              {/* Direct Pass Fast Option for Technicians */}
-              {role === 'technician' && onOpenDirectPass && (
+              {/* Direct Pass Fast Option for Technicians ONLY */}
+              {role === 'technician' && onOpenDirectPass && isFreeRegistrationEnabled && (
                 <div className="p-3 bg-gradient-to-r from-purple-950/80 via-purple-900/90 to-fuchsia-950 rounded-xl border border-purple-500/50 flex flex-col sm:flex-row items-center justify-between gap-3 text-white">
                   <div>
                     <div className="text-[10px] font-black uppercase tracking-wider text-purple-300">
@@ -408,7 +341,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Email Address (Receipt)
+                      Email Address (Optional)
                     </label>
                     <input
                       type="email"
@@ -422,92 +355,93 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
 
                 {validationError && (
                   <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-700 text-xs font-semibold flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+                    <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
                     <span>{validationError}</span>
                   </div>
                 )}
 
-                {activePassFound && (
-                  <div className="p-4 bg-emerald-50 border-2 border-emerald-500 rounded-xl space-y-2 animate-fadeIn">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2 text-emerald-950 font-black text-xs">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                        <span>Active Pass Detected · Entry Unrestricted</span>
-                      </div>
-                      <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-600 text-white">
-                        {activePassFound.remainingHours}h Left
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-emerald-800 leading-relaxed">
-                      Welcome back, <strong>{activePassFound.name}</strong>! Your pass is active and verified ({activePassFound.source}). You do not need to pay again until your time expires.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={handleEnterWithActivePass}
-                      className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-black text-xs rounded-lg shadow transition-all cursor-pointer flex items-center justify-center gap-2"
-                    >
-                      <Check className="w-4 h-4" />
-                      <span>Enter {role === 'customer' ? 'Customer Space' : 'Technician Space'} Directly (Ksh. 0)</span>
-                    </button>
-                  </div>
-                )}
-
-                {/* PESAPAL PAYMENT BUTTONS (Strictly bypassed when active pass is detected) */}
-                {!activePassFound ? (
-                  <div className="pt-2 space-y-2.5">
-                    {/* Primary M-Pesa / Pesapal Button */}
-                    <button
-                      type="button"
-                      onClick={() => handleStartPesapalPayment('mpesa')}
-                      className="w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-black text-xs sm:text-sm rounded-xl shadow-md shadow-emerald-600/25 transition-all flex items-center justify-center gap-2 cursor-pointer transform hover:scale-[1.01]"
-                    >
+                {/* ZETUPAY STK PUSH BUTTON */}
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={handleStartZetuPayStk}
+                    className="w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 disabled:cursor-wait text-white font-black text-xs sm:text-sm rounded-xl shadow-md shadow-emerald-600/25 transition-all flex items-center justify-center gap-2 cursor-pointer transform hover:scale-[1.01]"
+                  >
+                    {isSubmitting ? (
+                      <Loader2 className="w-4 h-4 text-emerald-100 animate-spin" />
+                    ) : (
                       <Smartphone className="w-4 h-4 text-emerald-100" />
-                      <span>Pay with M-Pesa / Pesapal · Ksh. {LOGIN_FEE_KSH}</span>
-                      <ArrowRight className="w-4 h-4 ml-auto" />
-                    </button>
-
-                    {/* Secondary Card / Airtel Button */}
-                    <button
-                      type="button"
-                      onClick={() => handleStartPesapalPayment('card')}
-                      className="w-full py-3 px-4 bg-slate-900 hover:bg-black text-white font-bold text-xs sm:text-sm rounded-xl border border-slate-800 transition-all flex items-center justify-center gap-2 cursor-pointer"
-                    >
-                      <CreditCard className="w-4 h-4 text-slate-300" />
-                      <span>Pay with Visa / Mastercard / Airtel (Pesapal)</span>
-                    </button>
-                  </div>
-                ) : (
-                  <div className="pt-1 text-center">
-                    <p className="text-[11px] text-emerald-700 font-semibold">
-                      ✓ No payment required. Your verified access pass is active.
-                    </p>
-                  </div>
-                )}
+                    )}
+                    <span>
+                      {isSubmitting
+                        ? 'Sending M-Pesa STK Push...'
+                        : `Pay Ksh. ${LOGIN_FEE_KSH} via M-Pesa STK Push`}
+                    </span>
+                    <ArrowRight className="w-4 h-4 ml-auto" />
+                  </button>
+                </div>
               </div>
 
               {/* Bottom Quick Links */}
               <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
                 <div className="flex items-center gap-1.5 text-[11px] text-slate-500 font-medium">
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                  <span>Pesapal API 3.0 · Instant M-Pesa Prompt</span>
+                  <span>ZetuPay · Instant Safaricom M-Pesa STK Push</span>
                 </div>
               </div>
             </div>
           )}
 
-          {paymentStep === 'processing' && (
-            <div className="py-12 text-center space-y-4 animate-fadeIn">
+          {paymentStep === 'awaiting_pin' && (
+            <div className="py-8 text-center space-y-5 animate-fadeIn">
               <div className="w-16 h-16 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto shadow-inner">
                 <Loader2 className="w-8 h-8 animate-spin" />
               </div>
-              <h3 className="text-lg font-black text-slate-900">
-                Processing Pesapal Payment...
-              </h3>
-              <p className="text-xs text-slate-600 max-w-sm mx-auto leading-relaxed">
-                {statusMessage}
-              </p>
-              <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-emerald-50 rounded-lg text-xs font-mono text-emerald-800 border border-emerald-200">
-                <span>Amount: Ksh. {LOGIN_FEE_KSH}</span>
+              <div className="space-y-1">
+                <span className="inline-block px-2.5 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase tracking-wider rounded-full">
+                  M-Pesa STK Push Sent
+                </span>
+                <h3 className="text-lg font-black text-slate-900">
+                  Enter M-Pesa PIN on Your Phone
+                </h3>
+                <p className="text-xs text-slate-600 max-w-sm mx-auto leading-relaxed">
+                  {statusMessage}
+                </p>
+              </div>
+
+              <div className="bg-slate-50 rounded-xl p-4 border border-slate-200 text-xs space-y-1.5 max-w-sm mx-auto text-left">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Phone Number:</span>
+                  <span className="font-mono font-bold text-slate-900">{phone}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Amount:</span>
+                  <span className="font-mono font-bold text-emerald-700">Ksh. {LOGIN_FEE_KSH}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Reference:</span>
+                  <span className="font-mono text-slate-700">{paymentReference}</span>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2 max-w-sm mx-auto">
+                <button
+                  type="button"
+                  disabled={isCheckingStatus}
+                  onClick={handleManualStatusCheck}
+                  className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-4 h-4 ${isCheckingStatus ? 'animate-spin' : ''}`} />
+                  <span>{isCheckingStatus ? 'Checking M-Pesa Status...' : 'I Have Entered My M-Pesa PIN · Check Status'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPaymentStep('details')}
+                  className="w-full py-2 text-xs text-slate-500 hover:text-slate-800 font-semibold cursor-pointer"
+                >
+                  Cancel / Change Phone Number
+                </button>
               </div>
             </div>
           )}
@@ -518,10 +452,10 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                 <CheckCircle2 className="w-8 h-8" />
               </div>
               <h3 className="text-xl font-black text-slate-900">
-                Pesapal Payment Confirmed!
+                M-Pesa Payment Confirmed!
               </h3>
               <p className="text-xs text-slate-600 max-w-sm mx-auto">
-                Your <strong>24-hour access pass</strong> has been activated successfully via Pesapal M-Pesa / Card. Redirecting you to your portal...
+                Your <strong>24-hour access pass</strong> has been activated successfully via ZetuPay M-Pesa STK Push. Redirecting you to your portal...
               </p>
               {confirmationCode && (
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 font-mono text-xs text-slate-700 max-w-xs mx-auto">

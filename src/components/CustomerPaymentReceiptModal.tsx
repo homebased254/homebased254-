@@ -1,24 +1,28 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   CheckCircle2,
   Printer,
   X,
   ShieldCheck,
-  Phone,
-  MapPin,
-  Calendar,
-  CreditCard,
   Loader2,
   Wrench,
   Receipt,
-  Sparkles,
   ArrowRight,
-  Smartphone
+  Smartphone,
+  Download,
+  RefreshCw,
+  AlertCircle
 } from 'lucide-react';
-import { Booking, OFFICE_PHONE_DISPLAY, kshToUsd } from '../types';
-import { markBookingPaid, getStoredPricing, disburseSingleTechnicianPayout } from '../utils/session';
-import { submitPesapalOrder, checkPesapalStatus } from '../utils/pesapalClient';
-import { Download } from 'lucide-react';
+import {
+  Booking,
+  BUSINESS_WEBSITE,
+  OFFICE_PHONE_DISPLAY,
+  RECEIPT_THANK_YOU_STATEMENT,
+  kshToUsd
+} from '../types';
+import { markBookingPaid } from '../utils/session';
+import { initiateZetuPayPayment, checkZetuPayStatus } from '../utils/zetupayClient';
+import { bookingToUnifiedReceipt, downloadReceiptPdf } from '../utils/receiptPdf';
 
 interface CustomerPaymentReceiptModalProps {
   isOpen: boolean;
@@ -33,110 +37,139 @@ export const CustomerPaymentReceiptModal: React.FC<CustomerPaymentReceiptModalPr
   booking,
   onPaymentCompleted
 }) => {
-  const [step, setStep] = useState<'pay' | 'pin_prompt' | 'processing' | 'receipt'>(
-    booking.paymentStatus === 'paid' ? 'receipt' : 'pay'
+  const [step, setStep] = useState<'pay' | 'awaiting_pin' | 'processing' | 'receipt'>(
+    booking.paymentStatus === 'paid' ? 'receipt' : (booking.stkPushInitiated ? 'awaiting_pin' : 'pay')
   );
-  const [amountKsh, setAmountKsh] = useState<number>(booking.paidAmountKsh || booking.estimatedTotalKsh || 2500);
+  const amountKsh = Number(booking.paidAmountKsh || booking.estimatedTotalKsh || 2500);
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState(
     booking.customerPhone && booking.customerPhone !== '0711 408 365' && booking.customerPhone !== '+254711408365'
       ? booking.customerPhone
       : ''
   );
-  const [mpesaPin, setMpesaPin] = useState('');
-  const [receiptCode, setReceiptCode] = useState(booking.receiptNumber || 'PESAPAL-' + Math.floor(10000000 + Math.random() * 90000000));
-  const [orderTrackingId, setOrderTrackingId] = useState('');
-  const [statusMessage, setStatusMessage] = useState('');
+  const [receiptCode, setReceiptCode] = useState(
+    booking.uniqueReceiptNumber || booking.receiptNumber || booking.zetupayConfirmationCode || ('HBR-' + booking.id)
+  );
+  const [paymentReference, setPaymentReference] = useState(
+    booking.zetupayReference || `REPAIR-${booking.id}`
+  );
+  const [paymentKey, setPaymentKey] = useState('');
+  const [statusMessage, setStatusMessage] = useState(
+    booking.stkPushInitiated
+      ? `Check your phone (${booking.customerPhone}) for the M-Pesa STK Push prompt and enter your PIN.`
+      : ''
+  );
+  const [errorMessage, setErrorMessage] = useState('');
+  const [isCheckingStatus, setIsCheckingStatus] = useState(false);
 
-  const pricing = getStoredPricing();
-  const techPayout = Math.round(amountKsh * (pricing.technicianPayoutPercent / 100)); // 85%
-  const platformFee = Math.round(amountKsh * (pricing.platformCommissionPercent / 100)); // 15%
   const amountUsd = kshToUsd(amountKsh);
+
+  useEffect(() => {
+    if (booking.paymentStatus === 'paid') {
+      setStep('receipt');
+      setReceiptCode(booking.uniqueReceiptNumber || booking.receiptNumber || booking.zetupayConfirmationCode || receiptCode);
+    }
+  }, [booking.paymentStatus, booking.receiptNumber, booking.uniqueReceiptNumber, booking.zetupayConfirmationCode]);
+
+  // Poll ZetuPay payment status (DB + ZetuPay status API) while awaiting customer M-Pesa PIN confirmation
+  useEffect(() => {
+    if (!isOpen || !paymentReference || step === 'receipt' || step === 'pay') return;
+
+    let isMounted = true;
+    const interval = setInterval(async () => {
+      try {
+        const res = await checkZetuPayStatus(paymentReference, paymentKey);
+        if (!isMounted) return;
+        if (res.paid || res.status === 'paid') {
+          clearInterval(interval);
+          const code = res.confirmationCode || res.receiptNumber || paymentReference;
+          setReceiptCode(code);
+          finishPayment(code, email, res.booking);
+        } else if (res.status === 'failed' || res.status === 'cancelled') {
+          clearInterval(interval);
+          setErrorMessage(res.message || 'M-Pesa payment was cancelled or failed. Please try again.');
+          setStep('pay');
+        }
+      } catch {
+        // Continue polling silently
+      }
+    }, 3000);
+
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
+  }, [isOpen, paymentReference, paymentKey, step, amountKsh, email, booking.id]);
 
   if (!isOpen) return null;
 
-  const handleStartPayment = (channel: 'mpesa' | 'card' | 'airtel' = 'mpesa') => {
-    if (channel === 'mpesa') {
-      setStep('pin_prompt');
+  const handleTriggerZetuPayStk = async () => {
+    const cleanPhone = (phone || booking.customerPhone || '').trim();
+    if (!cleanPhone || cleanPhone.replace(/\D/g, '').length < 9) {
+      setErrorMessage('Please enter a valid Safaricom M-Pesa phone number.');
       return;
     }
-    triggerPesapalProcessing(channel);
-  };
+    if (!amountKsh || amountKsh < 1) {
+      setErrorMessage('Please enter a valid repair settlement amount.');
+      return;
+    }
 
-  const handleAuthorizeMpesaPin = () => {
-    triggerPesapalProcessing('mpesa');
-  };
-
-  const triggerPesapalProcessing = async (channel: 'mpesa' | 'card' | 'airtel') => {
+    setErrorMessage('');
+    const ref = `REPAIR-${booking.id}-${Date.now().toString().slice(-5)}`;
+    setPaymentReference(ref);
+    setPaymentKey('');
     setStep('processing');
-    setStatusMessage(
-      channel === 'mpesa'
-        ? `M-Pesa STK Push Authorized. Verifying Ksh. ${amountKsh} payment...`
-        : `Opening Pesapal Secure Card Processing for Ksh. ${amountKsh}...`
-    );
+    setStatusMessage(`Initiating ZetuPay M-Pesa STK Push for Ksh. ${amountKsh.toLocaleString()}...`);
 
-    try {
-      const cleanPhone = phone.replace(/[^0-9]/g, '');
-      const order = await submitPesapalOrder({
-        amountKsh,
-        description: `Repair Settlement: Job #${booking.id}`,
-        customerName: booking.customerName,
-        phone: cleanPhone,
-        email: email || undefined,
-        role: 'customer',
-        customId: `REPAIR-${booking.id}`
-      });
-
-      const currentTrackingId = order.orderTrackingId;
-      setOrderTrackingId(currentTrackingId);
-
-      if (!order.isSimulated && order.redirectUrl) {
-        setStatusMessage(`Redirecting to secure Pesapal checkout for Ksh. ${amountKsh}...`);
-        sessionStorage.setItem('pending_repair_payment', JSON.stringify({
-          orderTrackingId: currentTrackingId,
-          bookingId: booking.id,
-          amountKsh,
-          email,
-          phone: cleanPhone
-        }));
-        window.location.href = order.redirectUrl;
-        return;
+    const res = await initiateZetuPayPayment({
+      type: 'repair',
+      phoneNumber: cleanPhone,
+      amount: amountKsh,
+      reference: ref,
+      name: booking.customerName,
+      bookingId: booking.id,
+      metadata: {
+        email: email.trim() || undefined
       }
+    });
 
-      setStatusMessage('Payment verified! Stamping 30-day workmanship guarantee and generating receipt...');
-      const statusRes = await checkPesapalStatus(currentTrackingId);
-      const code = statusRes.confirmationCode || `QHX${Math.floor(1000000 + Math.random() * 9000000)}`;
-      setReceiptCode(code);
+    if (!res.success) {
+      setErrorMessage(res.error || res.message || 'Unable to send M-Pesa STK Push. Please check your phone number and try again.');
+      setStep('pay');
+      return;
+    }
 
-      finishPayment(code, email);
+    setPaymentKey(res.paymentKey || '');
+    setStatusMessage(
+      res.message || `Check your phone (${cleanPhone}) to approve the payment and enter your M-Pesa PIN.`
+    );
+    setStep('awaiting_pin');
+  };
 
-    } catch (e) {
-      console.warn('Pesapal fallback for repair payment:', e);
-      const fallbackCode = `PESAPAL-${Date.now().toString().slice(-8)}`;
-      setReceiptCode(fallbackCode);
-      finishPayment(fallbackCode, email || 'customer@pesapal.com');
+  const handleCheckStatusNow = async () => {
+    if (!paymentReference) return;
+    setIsCheckingStatus(true);
+    setErrorMessage('');
+    try {
+      const res = await checkZetuPayStatus(paymentReference, paymentKey);
+      if (res.paid || res.status === 'paid') {
+        const code = res.confirmationCode || res.receiptNumber || paymentReference;
+        setReceiptCode(code);
+        finishPayment(code, email, res.booking);
+      } else if (res.status === 'failed' || res.status === 'cancelled') {
+        setErrorMessage(res.message || 'M-Pesa payment was cancelled or failed. Please try again.');
+        setStep('pay');
+      } else {
+        setStatusMessage(res.message || 'Waiting for M-Pesa PIN authorization on customer phone...');
+      }
+    } finally {
+      setIsCheckingStatus(false);
     }
   };
 
-  const finishPayment = async (codeToUse: string, payerEmail?: string) => {
-    // 1. Mark booking paid locally
-    const result = markBookingPaid(booking.id, amountKsh, 'pesapal', codeToUse, payerEmail);
-    const updated = result.updatedBookings.find(b => b.id === booking.id);
-
-    // 2. AUTOMATED 85/15 SINGLE-TECHNICIAN PAYOUT DISBURSEMENT
-    // As soon as payment is completed, route funds exclusively to the ONE technician who performed the job
-    const itemDesc = booking.items.map(i => `${i.itemName} (${i.brand})`).join(', ');
-    await disburseSingleTechnicianPayout({
-      bookingId: booking.id,
-      technicianId: booking.technicianId || 'tech-1',
-      technicianName: booking.technicianName || 'Assigned Lead Technician',
-      technicianPhone: booking.technicianPhone || '+254711408365',
-      customerName: booking.customerName,
-      customerPhone: booking.customerPhone,
-      totalAmountKsh: amountKsh,
-      itemSummary: itemDesc
-    });
-
+  const finishPayment = (codeToUse: string, payerEmail?: string, serverBooking?: Booking) => {
+    const result = markBookingPaid(booking.id, amountKsh, 'zetupay', codeToUse, payerEmail);
+    const updated = serverBooking || result.updatedBookings.find(b => b.id === booking.id);
     if (updated) {
       onPaymentCompleted(updated);
     }
@@ -158,7 +191,7 @@ export const CustomerPaymentReceiptModal: React.FC<CustomerPaymentReceiptModalPr
             </div>
             <div>
               <h3 className="text-lg font-extrabold tracking-tight">
-                {step === 'receipt' ? 'Official Repair Receipt & Guarantee' : 'Secure Pesapal Payment Settlement'}
+                {step === 'receipt' ? 'Official Repair Receipt & Guarantee' : 'M-Pesa Repair Settlement'}
               </h3>
               <p className="text-xs text-emerald-100">
                 Job #{booking.id} · Verified Field Repair
@@ -217,30 +250,47 @@ export const CustomerPaymentReceiptModal: React.FC<CustomerPaymentReceiptModalPr
                   <span className="text-emerald-700 font-mono text-[11px] font-bold">100% Certified</span>
                 </div>
                 <p className="text-[11px] text-slate-600 leading-relaxed">
-                  Upon payment confirmation via Pesapal M-Pesa or Card, your official digital receipt with the authentic 30-day warranty guarantee stamp will be issued immediately.
+                  Upon M-Pesa STK Push payment confirmation via ZetuPay, your official digital receipt with the authentic 30-day warranty guarantee stamp will be issued immediately.
                 </p>
               </div>
 
-              {/* Amount & Inputs */}
+              {/* Authoritative Total Payable & Adjustment Breakdown */}
               <div className="space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Total Repair Amount to Pay (Ksh)
-                  </label>
-                  <div className="relative">
-                    <span className="absolute left-3.5 top-2.5 font-mono text-sm font-bold text-slate-400">
-                      Ksh
+                <div className="p-4 bg-gradient-to-r from-orange-50 to-purple-50 border-2 border-orange-200 rounded-xl space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-purple-900 uppercase tracking-wider">
+                      Final Payable Repair Amount (Verified)
                     </span>
-                    <input
-                      type="number"
-                      required
-                      min={100}
-                      value={amountKsh}
-                      onChange={(e) => setAmountKsh(Number(e.target.value))}
-                      className="w-full pl-12 pr-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                    />
+                    <span className="font-mono text-xl font-black text-orange-700">
+                      Ksh. {amountKsh.toLocaleString()}
+                    </span>
                   </div>
-                  <p className="text-[11px] text-slate-500 mt-1">
+                  {booking.priceAdjustmentReason && (
+                    <div className="pt-2 border-t border-orange-200 text-[11px] space-y-1 text-slate-700">
+                      {booking.originalEstimatedTotalKsh !== undefined && (
+                        <div className="flex justify-between">
+                          <span>Original Quoted Price:</span>
+                          <span className="font-mono font-semibold">Ksh. {booking.originalEstimatedTotalKsh.toLocaleString()}</span>
+                        </div>
+                      )}
+                      {booking.additionalChargesKsh ? (
+                        <div className="flex justify-between text-orange-800">
+                          <span>Additional Work / Spares:</span>
+                          <span className="font-mono font-bold">+ Ksh. {booking.additionalChargesKsh.toLocaleString()}</span>
+                        </div>
+                      ) : null}
+                      {booking.discountKsh ? (
+                        <div className="flex justify-between text-emerald-700">
+                          <span>Approved Discount:</span>
+                          <span className="font-mono font-bold">- Ksh. {booking.discountKsh.toLocaleString()}</span>
+                        </div>
+                      ) : null}
+                      <div className="text-purple-900 font-semibold">
+                        Admin Adjustment Reason: {booking.priceAdjustmentReason}
+                      </div>
+                    </div>
+                  )}
+                  <p className="text-[11px] text-slate-500">
                     Equivalent to <strong className="font-mono text-slate-900">${amountUsd.toFixed(2)} USD</strong> (Conversion rate ~ 130 KES/USD).
                   </p>
                 </div>
@@ -275,33 +325,30 @@ export const CustomerPaymentReceiptModal: React.FC<CustomerPaymentReceiptModalPr
                 </div>
               </div>
 
-              {/* Pesapal Payment Buttons */}
-              <div className="pt-2 space-y-2.5">
+              {errorMessage && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-xs font-semibold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
+
+              {/* ZetuPay STK Push Payment Button */}
+              <div className="pt-2">
                 <button
                   type="button"
-                  onClick={() => handleStartPayment('mpesa')}
+                  onClick={handleTriggerZetuPayStk}
                   className="w-full py-3.5 px-4 text-white font-extrabold text-xs sm:text-sm rounded-xl shadow-md transition-all cursor-pointer flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 shadow-emerald-600/30 transform hover:scale-[1.01]"
                 >
                   <Smartphone className="w-4 h-4 text-emerald-100" />
-                  <span>Pay with M-Pesa / Pesapal · Ksh. {amountKsh}</span>
+                  <span>Pay Ksh. {amountKsh.toLocaleString()} via M-Pesa STK Push</span>
                   <ArrowRight className="w-4 h-4 ml-auto" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleStartPayment('card')}
-                  className="w-full py-3 px-4 bg-slate-900 hover:bg-black text-white font-bold text-xs sm:text-sm rounded-xl border border-slate-800 transition-all flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <CreditCard className="w-4 h-4 text-slate-300" />
-                  <span>Visa / Mastercard / Airtel (Pesapal)</span>
                 </button>
               </div>
             </div>
           )}
 
-          {step === 'pin_prompt' && (
+          {step === 'awaiting_pin' && (
             <div className="space-y-5 animate-fadeIn">
-              {/* Authentic M-Pesa STK Push Screen */}
               <div className="bg-gradient-to-br from-emerald-900 to-teal-950 p-6 rounded-2xl text-white shadow-xl border-2 border-emerald-400">
                 <div className="flex items-center gap-3 mb-4">
                   <div className="w-10 h-10 rounded-full bg-emerald-500/30 flex items-center justify-center font-bold text-emerald-300">
@@ -309,17 +356,17 @@ export const CustomerPaymentReceiptModal: React.FC<CustomerPaymentReceiptModalPr
                   </div>
                   <div>
                     <span className="text-[10px] font-black tracking-widest uppercase text-emerald-400 bg-emerald-500/20 px-2 py-0.5 rounded">
-                      SAFARICOM M-PESA STK PUSH
+                      ZETUPAY M-PESA STK PUSH
                     </span>
                     <h4 className="text-sm font-bold text-white mt-0.5">
-                      Authorize Payment of Ksh. {amountKsh.toLocaleString()}
+                      Authorize Payment of Ksh. {amountKsh.toLocaleString()} on Your Phone
                     </h4>
                   </div>
                 </div>
 
                 <div className="bg-black/40 rounded-xl p-4 border border-emerald-500/30 font-mono space-y-2 text-xs">
                   <div className="text-emerald-300">
-                    Do you want to pay <strong>Ksh. {amountKsh.toLocaleString()}</strong> to <strong>HOME BASED SERVICES</strong> for completed repair <strong>Job #{booking.id}</strong>?
+                    {statusMessage || `Check your Safaricom phone for the M-Pesa STK Push prompt of Ksh. ${amountKsh.toLocaleString()} for completed repair Job #${booking.id}.`}
                   </div>
                   <div className="text-[11px] text-slate-400">
                     Technician: {booking.technicianName} ({booking.technicianPhone})
@@ -327,44 +374,28 @@ export const CustomerPaymentReceiptModal: React.FC<CustomerPaymentReceiptModalPr
                   <div className="text-[11px] text-slate-400">
                     Target Phone: <strong className="text-emerald-300">{phone || booking.customerPhone}</strong>
                   </div>
-                </div>
-
-                {/* PIN Input Box */}
-                <div className="mt-5 space-y-2">
-                  <label className="block text-xs font-semibold text-emerald-200">
-                    Enter M-Pesa PIN on your phone (or authorize below):
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="password"
-                      maxLength={4}
-                      value={mpesaPin}
-                      onChange={(e) => setMpesaPin(e.target.value)}
-                      placeholder="••••"
-                      className="w-full text-center tracking-[1em] text-2xl font-mono font-black py-3 bg-white/10 border-2 border-emerald-400/60 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-emerald-400"
-                    />
+                  <div className="text-[11px] text-slate-400">
+                    Reference: <strong className="text-emerald-300">{paymentReference}</strong>
                   </div>
-                  <p className="text-[11px] text-emerald-300/80 text-center">
-                    Enter your 4-digit secret M-Pesa PIN to complete payment and receive your official digital receipt.
-                  </p>
                 </div>
 
-                <div className="mt-6 flex flex-col gap-2">
+                <div className="mt-6 flex flex-col gap-2.5">
                   <button
                     type="button"
-                    onClick={handleAuthorizeMpesaPin}
-                    className="w-full py-3.5 px-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm rounded-xl shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2"
+                    disabled={isCheckingStatus}
+                    onClick={handleCheckStatusNow}
+                    className="w-full py-3.5 px-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm rounded-xl shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
                   >
-                    <CheckCircle2 className="w-5 h-5 text-slate-950" />
-                    <span>Authorize &amp; Pay Ksh. {amountKsh.toLocaleString()}</span>
+                    <RefreshCw className={`w-4 h-4 text-slate-950 ${isCheckingStatus ? 'animate-spin' : ''}`} />
+                    <span>{isCheckingStatus ? 'Checking M-Pesa Status...' : 'I Have Entered My M-Pesa PIN · Confirm Receipt'}</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => setStep('pay')}
-                    className="w-full py-2 text-xs text-slate-300 hover:text-white font-medium"
+                    className="w-full py-2 text-xs text-slate-300 hover:text-white font-medium cursor-pointer"
                   >
-                    Change Phone Number / Payment Option
+                    Resend STK Push / Change Phone Number
                   </button>
                 </div>
               </div>
@@ -378,7 +409,7 @@ export const CustomerPaymentReceiptModal: React.FC<CustomerPaymentReceiptModalPr
                 <Wrench className="w-6 h-6 text-teal-600 absolute" />
               </div>
               <h3 className="text-xl font-bold text-slate-900">
-                Processing Pesapal Payment...
+                Initiating ZetuPay M-Pesa STK Push...
               </h3>
               <p className="text-sm text-slate-600 max-w-sm mx-auto">
                 {statusMessage}
@@ -388,52 +419,44 @@ export const CustomerPaymentReceiptModal: React.FC<CustomerPaymentReceiptModalPr
 
           {step === 'receipt' && (
             <div className="space-y-6 animate-fadeIn">
-              {/* Receipt Paper Card */}
-              <div id="customer-printable-receipt" className="bg-slate-50 border-2 border-dashed border-slate-300 rounded-2xl p-6 sm:p-7 relative overflow-hidden">
+              {/* Chalk Orange & Purple Receipt Card */}
+              <div id="customer-printable-receipt" className="bg-gradient-to-b from-orange-50/60 via-white to-purple-50/50 border-2 border-orange-300 rounded-2xl p-6 sm:p-7 relative overflow-hidden">
                 {/* Official Guarantee Watermark Stamp */}
-                <div className="absolute right-4 top-4 rotate-[-12deg] pointer-events-none opacity-90">
-                  <div className="border-4 border-emerald-600 text-emerald-700 px-4 py-2 rounded-xl text-center shadow-xs bg-emerald-50/80">
-                    <div className="text-[10px] font-black tracking-widest uppercase">PESAPAL VERIFIED</div>
-                    <div className="text-sm font-black">30-DAY WARRANTY</div>
-                    <div className="text-[9px] font-mono">KENYA COUNTRYWIDE</div>
+                <div className="border-b-2 border-purple-200 pb-4 mb-4">
+                  <div className="text-xs font-mono text-orange-600 font-black uppercase tracking-wider mb-1">
+                    Official Service Payment Receipt · 30-Day Warranty
                   </div>
-                </div>
-
-                <div className="border-b border-slate-200 pb-4 mb-4">
-                  <div className="text-xs font-mono text-emerald-700 font-bold uppercase tracking-wider mb-1">
-                    Official Payment Receipt
-                  </div>
-                  <h4 className="font-black text-slate-900 text-base sm:text-lg">
+                  <h4 className="font-black text-purple-950 text-base sm:text-lg">
                     HOME BASED ELECTRONICS, ELECTRICAL &amp; REFRIGERATION SERVICES
                   </h4>
-                  <div className="text-xs text-slate-500 mt-0.5">
-                    Central Operations Hotline: {OFFICE_PHONE_DISPLAY} · Nationwide Dispatch
+                  <div className="text-xs text-slate-600 mt-0.5">
+                    {BUSINESS_WEBSITE} · Hotline: {OFFICE_PHONE_DISPLAY} · Nationwide Dispatch
                   </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-4 text-xs mb-4">
                   <div>
-                    <span className="text-slate-400 block text-[11px]">Receipt Reference</span>
-                    <span className="font-mono font-bold text-slate-900 text-sm">{receiptCode}</span>
+                    <span className="text-purple-700 font-bold block text-[11px]">Receipt Number</span>
+                    <span className="font-mono font-black text-slate-900 text-sm">{receiptCode}</span>
                   </div>
                   <div>
-                    <span className="text-slate-400 block text-[11px]">Date &amp; Time</span>
-                    <span className="font-mono text-slate-800">{new Date().toLocaleString()}</span>
+                    <span className="text-purple-700 font-bold block text-[11px]">Date &amp; Time</span>
+                    <span className="font-mono text-slate-800">{new Date(booking.paidAt || Date.now()).toLocaleString()}</span>
                   </div>
                   <div>
-                    <span className="text-slate-400 block text-[11px]">Customer Details</span>
+                    <span className="text-purple-700 font-bold block text-[11px]">Customer Details</span>
                     <span className="font-bold text-slate-900">{booking.customerName}</span>
                     <span className="text-slate-500 block text-[11px]">{booking.customerPhone} ({booking.estate})</span>
                   </div>
                   <div>
-                    <span className="text-slate-400 block text-[11px]">Assigned Lead Technician</span>
+                    <span className="text-purple-700 font-bold block text-[11px]">Assigned Lead Technician</span>
                     <span className="font-semibold text-slate-800">{booking.technicianName}</span>
                     <span className="text-slate-500 block text-[11px]">{booking.technicianPhone}</span>
                   </div>
                 </div>
 
-                <div className="border-t border-b border-slate-200 py-3 mb-4 space-y-1.5">
-                  <div className="text-[11px] font-bold text-slate-600 uppercase">Description of Work Done:</div>
+                <div className="border-t border-b border-purple-200 py-3 mb-4 space-y-1.5">
+                  <div className="text-[11px] font-bold text-orange-700 uppercase">Description of Work Done:</div>
                   <ul className="text-xs text-slate-800 space-y-1">
                     {booking.items.map((it, idx) => (
                       <li key={idx} className="flex justify-between">
@@ -443,27 +466,32 @@ export const CustomerPaymentReceiptModal: React.FC<CustomerPaymentReceiptModalPr
                     ))}
                   </ul>
 
-                  <div className="pt-2 border-t border-slate-200 flex justify-between text-xs font-black text-slate-900">
+                  {booking.priceAdjustmentReason && (
+                    <div className="text-[11px] bg-orange-50 border border-orange-200 rounded-lg p-2 text-orange-900">
+                      Original Quoted: Ksh. {(booking.originalEstimatedTotalKsh || amountKsh).toLocaleString()} · Reason: {booking.priceAdjustmentReason}
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-purple-100 flex justify-between text-xs font-black text-slate-900">
                     <span>Total Amount Paid</span>
-                    <span className="font-mono text-base text-emerald-700">Ksh. {amountKsh.toLocaleString()}</span>
+                    <span className="font-mono text-base text-orange-700">Ksh. {amountKsh.toLocaleString()}</span>
                   </div>
-                  <div className="flex justify-between text-[11px] text-slate-500">
+                  <div className="flex justify-between text-[11px] text-slate-600">
                     <span>Payment Method</span>
-                    <span className="font-mono text-emerald-700 font-bold">M-Pesa STK / Pesapal Verified</span>
+                    <span className="font-mono text-purple-800 font-bold">ZetuPay M-Pesa STK Push</span>
                   </div>
-                  <div className="flex justify-between text-[11px] text-slate-500">
+                  <div className="flex justify-between text-[11px] text-slate-600">
                     <span>Platform Guarantee Stamp</span>
-                    <span className="font-semibold text-emerald-700">30-Day Workmanship Warranty Active</span>
+                    <span className="font-semibold text-purple-800">30-Day Workmanship Warranty Active</span>
                   </div>
                 </div>
 
-                <div className="p-3 bg-emerald-100/60 rounded-xl border border-emerald-200 text-emerald-950 text-xs space-y-1">
-                  <div className="font-bold flex items-center gap-1.5">
-                    <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-                    <span>30-Day Workmanship Guarantee Active</span>
+                <div className="p-3.5 bg-gradient-to-r from-purple-900 to-orange-700 rounded-xl text-white text-center text-xs space-y-1">
+                  <div className="font-black text-orange-200">
+                    {RECEIPT_THANK_YOU_STATEMENT}
                   </div>
-                  <p className="text-[11px] text-emerald-800">
-                    If this appliance exhibits the same defect within 30 days, we re-dispatch the certified technician for free warranty service. Contact hotline: {OFFICE_PHONE_DISPLAY}.
+                  <p className="text-[11px] text-purple-100">
+                    30-Day Workmanship Guarantee Active · Helpline: {OFFICE_PHONE_DISPLAY}
                   </p>
                 </div>
               </div>
@@ -474,7 +502,7 @@ export const CustomerPaymentReceiptModal: React.FC<CustomerPaymentReceiptModalPr
                   <button
                     type="button"
                     onClick={handlePrintReceipt}
-                    className="flex-1 sm:flex-initial px-4 py-2.5 bg-slate-900 hover:bg-black text-white font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-2"
+                    className="flex-1 sm:flex-initial px-4 py-2.5 bg-purple-700 hover:bg-purple-800 text-white font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-2"
                   >
                     <Printer className="w-4 h-4" />
                     <span>Print Receipt</span>
@@ -482,20 +510,11 @@ export const CustomerPaymentReceiptModal: React.FC<CustomerPaymentReceiptModalPr
 
                   <button
                     type="button"
-                    onClick={() => {
-                      const text = `========================================================\nHOME BASED ELECTRONICS, ELECTRICAL & REFRIGERATION SERVICES\nOFFICIAL REPAIR RECEIPT & 30-DAY WARRANTY CERTIFICATE\n========================================================\nReceipt Reference: ${receiptCode}\nDate: ${new Date().toLocaleString()}\nCustomer: ${booking.customerName} (${booking.customerPhone})\nLocation: ${booking.estate}\nLead Technician: ${booking.technicianName} (${booking.technicianPhone})\n\nITEMS REPAIRED:\n${booking.items.map(i => `- ${i.itemName} (${i.brand}): ${i.selectedIssues.join(', ')}`).join('\n')}\n\nTOTAL AMOUNT PAID: Ksh. ${amountKsh.toLocaleString()}\nPAYMENT METHOD: Pesapal Kenya (M-Pesa)\nWARRANTY: 30-Day Workmanship Guarantee Active\nHotline: ${OFFICE_PHONE_DISPLAY}\n========================================================`;
-                      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement('a');
-                      a.href = url;
-                      a.download = `Receipt-${booking.id}.txt`;
-                      a.click();
-                      URL.revokeObjectURL(url);
-                    }}
-                    className="flex-1 sm:flex-initial px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs rounded-xl border border-slate-300 transition-all cursor-pointer flex items-center justify-center gap-2"
+                    onClick={() => downloadReceiptPdf(bookingToUnifiedReceipt({ ...booking, receiptNumber: receiptCode, paidAmountKsh: amountKsh }))}
+                    className="flex-1 sm:flex-initial px-4 py-2.5 bg-orange-600 hover:bg-orange-700 text-white font-bold text-xs rounded-xl shadow-sm transition-all cursor-pointer flex items-center justify-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Download Invoice</span>
+                    <span>Download PDF</span>
                   </button>
                 </div>
 

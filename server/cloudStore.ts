@@ -12,7 +12,10 @@
 
 import fs from 'fs';
 import path from 'path';
+import dotenv from 'dotenv';
 import { neon, NeonQueryFunction } from '@neondatabase/serverless';
+
+dotenv.config();
 
 export interface CloudDatabaseStatus {
   provider: 'neon_postgres' | 'local_state';
@@ -31,13 +34,19 @@ export interface AppDatabaseState {
   messages: any[];
   smsLogs: any[];
   payoutLedger: any[];
-  pesapalConfig: any;
+  zetupayTransactions?: Record<string, any>;
+  offlineReceipts?: any[];
+  priceAdjustments?: any[];
+  adminAuditLogs?: any[];
+  adminPhoneBook?: any[];
+  adminRecentCalls?: any[];
   pricing: any;
   mediaConfig?: {
     showcase: any[] | null;
     featuredVideo: any | null;
   };
   mediaAssets?: Record<string, { bufferBase64: string; mimeType: string; filename: string; createdAt: number }>;
+  sqlInitialHydrated?: boolean;
 }
 
 class UniversalCloudStore {
@@ -143,32 +152,56 @@ class UniversalCloudStore {
     } catch (tmpErr) {}
   }
 
+  private withDbTimeout<T>(promise: Promise<T>, label: string, timeoutMs = 8000): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      promise.then(
+        (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  }
+
   // ==========================================
   // MASTER PUBLIC API: LOAD & PERSIST
   // ==========================================
-  public async loadState(seedDefault: AppDatabaseState): Promise<AppDatabaseState> {
+  public async loadState(seedDefault: AppDatabaseState, forceRefresh = false): Promise<AppDatabaseState> {
     const now = Date.now();
 
-    // 1. If memory cache already exists and has been populated
-    if (this.inMemoryCache) {
+    // 1. If memory cache already exists and forceRefresh is not requested
+    if (this.inMemoryCache && !forceRefresh) {
       return this.inMemoryCache;
     }
 
-    // 2. If Neon PostgreSQL is configured, load authoritative state from cloud
+    // 2. If Neon PostgreSQL is configured, load authoritative state from cloud (8s guard)
     const neonUrl = this.getNeonUrl();
     if (neonUrl) {
       try {
         const sql = neon(neonUrl);
         if (!this.neonTableInitialized) {
-          await sql`CREATE TABLE IF NOT EXISTS hbe_app_state (
-            id VARCHAR(50) PRIMARY KEY,
-            data JSONB NOT NULL,
-            updated_at BIGINT NOT NULL
-          );`;
+          await this.withDbTimeout(
+            sql`CREATE TABLE IF NOT EXISTS hbe_app_state (
+              id VARCHAR(50) PRIMARY KEY,
+              data JSONB NOT NULL,
+              updated_at BIGINT NOT NULL
+            );`,
+            'Neon init'
+          );
           this.neonTableInitialized = true;
         }
 
-        const rows = await sql`SELECT data FROM hbe_app_state WHERE id = 'master_state' LIMIT 1;`;
+        const rows = await this.withDbTimeout(
+          sql`SELECT data FROM hbe_app_state WHERE id = 'master_state' LIMIT 1;`,
+          'Neon loadState'
+        );
         if (rows && rows.length > 0 && rows[0].data) {
           const cloudData = typeof rows[0].data === 'string' ? JSON.parse(rows[0].data) : rows[0].data;
           const merged: AppDatabaseState = { ...seedDefault, ...cloudData };
@@ -206,25 +239,31 @@ class UniversalCloudStore {
     // Immediately persist to local file or /tmp synchronously
     this.saveToLocalFileSafe(state);
 
-    // If Neon PostgreSQL is configured, persist to cloud
+    // If Neon PostgreSQL is configured, persist to cloud (8s guard)
     const neonUrl = this.getNeonUrl();
     if (neonUrl) {
       try {
         const sql = neon(neonUrl);
         if (!this.neonTableInitialized) {
-          await sql`CREATE TABLE IF NOT EXISTS hbe_app_state (
-            id VARCHAR(50) PRIMARY KEY,
-            data JSONB NOT NULL,
-            updated_at BIGINT NOT NULL
-          );`;
+          await this.withDbTimeout(
+            sql`CREATE TABLE IF NOT EXISTS hbe_app_state (
+              id VARCHAR(50) PRIMARY KEY,
+              data JSONB NOT NULL,
+              updated_at BIGINT NOT NULL
+            );`,
+            'Neon init'
+          );
           this.neonTableInitialized = true;
         }
 
         const jsonString = JSON.stringify(state);
-        await sql`INSERT INTO hbe_app_state (id, data, updated_at)
-          VALUES ('master_state', ${jsonString}::jsonb, ${state.updatedAt})
-          ON CONFLICT (id) DO UPDATE
-          SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at;`;
+        await this.withDbTimeout(
+          sql`INSERT INTO hbe_app_state (id, data, updated_at)
+            VALUES ('master_state', ${jsonString}::jsonb, ${state.updatedAt})
+            ON CONFLICT (id) DO UPDATE
+            SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at;`,
+          'Neon saveState'
+        );
         this.neonConnected = true;
       } catch (neonErr: any) {
         this.lastSyncError = `Neon save notice: ${neonErr.message}`;

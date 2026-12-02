@@ -44,25 +44,16 @@ export const HostAndGoLiveModal: React.FC<HostAndGoLiveModalProps> = ({ isOpen, 
 
   // Vercel Environment Variables - Ready to paste directly into Vercel's Environment Variables box
   const vercelEnvSnippet = `NODE_ENV=production
-PESAPAL_MODE=live
-PESAPAL_CONSUMER_KEY=
-PESAPAL_CONSUMER_SECRET=
-PESAPAL_IPN_ID=
+ZETUPAY_SECRET_KEY=
+ZETUPAY_WALLET_ID=88314
 DISABLE_HMR=true
 BUSINESS_NAME="${BUSINESS_NAME}"
 OFFICE_PHONE="+254711408365"
 
-# Optional Cloud Database (Vercel KV / Upstash / Supabase)
+# Optional Cloud Database (Neon / Vercel KV / Supabase)
+# DATABASE_URL=
 # KV_REST_API_URL=
-# KV_REST_API_TOKEN=
-# SUPABASE_URL=
-# SUPABASE_KEY=
-
-# Optional Cloud Media Storage (Cloudinary / Vercel Blob)
-# CLOUDINARY_CLOUD_NAME=
-# CLOUDINARY_API_KEY=
-# CLOUDINARY_API_SECRET=
-# BLOB_READ_WRITE_TOKEN=`;
+# KV_REST_API_TOKEN=`;
 
   const vercelCliCommand = `npx vercel --prod`;
 
@@ -92,12 +83,10 @@ NODE_ENV=production
 PORT=3000
 DISABLE_HMR=true
 
-# PESAPAL API V3.0 PAYMENT GATEWAY CREDENTIALS
-# Mode: 'sandbox' for testing or 'live' for real payments
-PESAPAL_MODE=live
-PESAPAL_CONSUMER_KEY=
-PESAPAL_CONSUMER_SECRET=
-PESAPAL_IPN_ID=
+# ZETUPAY M-PESA STK PUSH & WEBHOOK CREDENTIALS
+# Webhook Endpoint: https://hbelectronics.co.ke/api/zetupay/callback
+ZETUPAY_SECRET_KEY=
+ZETUPAY_WALLET_ID=88314
 
 # APPLICATION SETTINGS
 BUSINESS_NAME="${BUSINESS_NAME}"
@@ -118,10 +107,8 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
-      - PESAPAL_MODE=live
-      - PESAPAL_CONSUMER_KEY=YOUR_PESAPAL_CONSUMER_KEY
-      - PESAPAL_CONSUMER_SECRET=YOUR_PESAPAL_CONSUMER_SECRET
-      - PESAPAL_IPN_ID=YOUR_PESAPAL_IPN_ID
+      - ZETUPAY_SECRET_KEY=YOUR_ZETUPAY_SECRET_KEY
+      - ZETUPAY_WALLET_ID=88314
 `;
 
   const pm2Config = `module.exports = {
@@ -134,10 +121,8 @@ services:
     env: {
       NODE_ENV: 'production',
       PORT: 3000,
-      PESAPAL_MODE: 'live',
-      PESAPAL_CONSUMER_KEY: 'YOUR_PESAPAL_CONSUMER_KEY',
-      PESAPAL_CONSUMER_SECRET: 'YOUR_PESAPAL_CONSUMER_SECRET',
-      PESAPAL_IPN_ID: 'YOUR_PESAPAL_IPN_ID'
+      ZETUPAY_SECRET_KEY: 'YOUR_ZETUPAY_SECRET_KEY',
+      ZETUPAY_WALLET_ID: '88314'
     }
   }]
 };`;
@@ -158,11 +143,11 @@ services:
                   Host &amp; Go Live Deployment Bundle
                 </h2>
                 <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                  Pesapal API v3.0 · M-Pesa &amp; Cards · Vercel Ready
+                  ZetuPay M-Pesa STK Push · Vercel Ready
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                Integrated exclusively with Pesapal API v3.0 (M-Pesa STK Push, Airtel, Visa/Mastercard). Ready for instant deployment on Vercel, Docker, or Linux VPS.
+                Integrated exclusively with ZetuPay M-Pesa STK Push &amp; HMAC-SHA256 callbacks (`/api/zetupay/callback`). Ready for instant deployment on Vercel, Docker, or Linux VPS.
               </p>
             </div>
           </div>
@@ -183,7 +168,7 @@ services:
               <span>Full Codebase Package &amp; 1-Click Hosting</span>
             </div>
             <p className="text-xs text-slate-200">
-              Download the entire project ZIP archive or copy pre-configured Pesapal environment variables for Vercel.
+              Download the entire project ZIP archive or copy pre-configured ZetuPay environment variables for Vercel.
             </p>
           </div>
 
@@ -319,7 +304,7 @@ services:
                       <span>1. Paste This in Vercel &rarr; Environment Variables</span>
                     </h3>
                     <p className="text-xs text-slate-400">
-                      Standard Pesapal API v3.0 environment configuration.
+                      Standard ZetuPay M-Pesa STK Push &amp; Webhook configuration (`ZETUPAY_WALLET_ID=88314`).
                     </p>
                   </div>
                   <button
@@ -371,7 +356,7 @@ services:
                       <span>3. `vercel.json` Routing Configuration (Included in Root)</span>
                     </h3>
                     <p className="text-xs text-slate-400">
-                      Routes both static Vite frontend and `/api/*` Pesapal serverless endpoints.
+                      Routes both static Vite frontend and `/api/*` ZetuPay serverless endpoints.
                     </p>
                   </div>
                   <button
@@ -426,7 +411,7 @@ services:
                     <span>Click Deploy</span>
                   </div>
                   <p className="text-slate-400 text-[11px]">
-                    Live in ~45 seconds with automatic HTTPS SSL and Pesapal integration!
+                    Live in ~45 seconds with automatic HTTPS SSL and ZetuPay M-Pesa STK integration!
                   </p>
                 </div>
               </div>
@@ -445,7 +430,7 @@ services:
                       <span>Complete Project Archive (homebased-services-project.zip)</span>
                     </div>
                     <p className="text-xs text-slate-300 leading-relaxed max-w-xl">
-                      A complete, standalone ZIP archive containing all source code (React, TypeScript, Tailwind CSS, Express backend, Pesapal API v3.0 gateway, images, configurations, and Vercel files). Ready to extract and deploy anywhere.
+                      A complete, standalone ZIP archive containing all source code (React, TypeScript, Tailwind CSS, Express backend, ZetuPay M-Pesa STK gateway, images, configurations, and Vercel files). Ready to extract and deploy anywhere.
                     </p>
                   </div>
 
@@ -455,14 +440,14 @@ services:
                     className="px-5 py-3 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-black text-xs sm:text-sm rounded-xl shadow-lg shadow-amber-950/40 transition-all flex items-center justify-center gap-2 cursor-pointer shrink-0"
                   >
                     <Download className="w-4 h-4 text-slate-950" />
-                    <span>Download ZIP Now (7.0 MB)</span>
+                    <span>Download ZIP Now</span>
                   </a>
                 </div>
 
                 <div className="pt-2 border-t border-slate-800 grid grid-cols-2 sm:grid-cols-4 gap-3 text-[11px] text-slate-400 font-mono">
                   <div>Package: <strong className="text-slate-200">homebased-services-project.zip</strong></div>
                   <div>Format: <strong className="text-slate-200">Standard .ZIP</strong></div>
-                  <div>Gateway: <strong className="text-emerald-400">Pesapal Only (M-Pesa, Airtel, Cards)</strong></div>
+                  <div>Gateway: <strong className="text-emerald-400">ZetuPay Only (M-Pesa STK Push)</strong></div>
                   <div>Status: <strong className="text-emerald-400">Pre-bundled &amp; Ready</strong></div>
                 </div>
               </div>
@@ -480,17 +465,17 @@ services:
                       <span>Frontend (React 19, TypeScript, Vite)</span>
                     </div>
                     <p className="text-slate-400 text-[11px]">
-                      Complete client application, Technician Registration Flow, Customer Repair Flow, Admin Portal, and Pesapal Payment Modal.
+                      Complete client application, Technician Registration Flow, Customer Repair Flow, Admin Portal, and ZetuPay M-Pesa Payment Modal.
                     </p>
                   </div>
 
                   <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 space-y-1">
                     <div className="font-bold text-amber-300 flex items-center gap-1.5">
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Backend &amp; Pesapal API v3.0 Gateway</span>
+                      <span>Backend &amp; ZetuPay M-Pesa Gateway</span>
                     </div>
                     <p className="text-slate-400 text-[11px]">
-                      <code>server.ts</code> and <code>server/pesapal.ts</code> supporting order creation, IPN registration, status checks, and transaction ledger.
+                      <code>server.ts</code> and <code>server/zetupay.ts</code> supporting STK Push initiation, status polling, and HMAC-SHA256 webhooks.
                     </p>
                   </div>
 
@@ -594,7 +579,7 @@ services:
                     <span>Port 3000 / 80 Ready</span>
                   </div>
                   <p className="text-slate-400 text-[11px]">
-                    Serves both the React frontend and the Pesapal payment API endpoints on port 3000.
+                    Serves both the React frontend and the ZetuPay M-Pesa payment API endpoints on port 3000.
                   </p>
                 </div>
               </div>
@@ -608,7 +593,7 @@ services:
                 <div>
                   <h3 className="text-sm font-bold text-white">Production `.env` Configuration File</h3>
                   <p className="text-xs text-slate-400">
-                    Includes Pesapal API v3.0 environment variables.
+                    Includes ZetuPay environment variables (`ZETUPAY_SECRET_KEY`, `ZETUPAY_WALLET_ID`).
                   </p>
                 </div>
                 <button
@@ -682,7 +667,7 @@ services:
         <div className="bg-slate-950 px-6 py-3.5 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400 shrink-0">
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-            <span>Pesapal Gateway Active · M-Pesa, Airtel &amp; Cards Exclusive</span>
+            <span>ZetuPay Gateway Active · M-Pesa STK Push Exclusive</span>
           </div>
           <div>
             Support Helpline: <strong className="text-slate-200 font-mono">{OFFICE_PHONE_DISPLAY}</strong>

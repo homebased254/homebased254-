@@ -22,10 +22,12 @@ html, body {
   position: relative;
 }
 
-/* Ensure all media fits within viewport cleanly on mobile */
-img, video, iframe {
-  max-width: 100%;
-  height: auto;
+/* Ensure all media fits within viewport cleanly on mobile while letting utility heights work */
+@layer base {
+  img, video, iframe {
+    max-width: 100%;
+    height: auto;
+  }
 }
 
 /* Prevent text overflow on mobile screens */

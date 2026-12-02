@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Wrench,
   CheckCircle2,
@@ -16,30 +16,33 @@ import {
   Radio,
   Lock,
   BadgeCheck,
-  CreditCard,
   DollarSign,
   Smartphone,
   Camera,
   Upload,
   X,
-  Image as ImageIcon
+  Image as ImageIcon,
+  RefreshCw
 } from 'lucide-react';
 import { SessionPass, TechnicianProfile, Technician, OFFICE_PHONE_DISPLAY, kshToUsd } from '../types';
 import { REPAIR_ITEMS, KENYA_ESTATES } from '../data/repairItems';
 import { saveTechnicianProfileToSession, activateTechnicianMembership, addOrUpdateTechnician, saveTechnicianToServer, MEMBERSHIP_PRICE_KSH, saveSession } from '../utils/session';
-import { submitPesapalOrder, checkPesapalStatus } from '../utils/pesapalClient';
+import { initiateZetuPayPayment, checkZetuPayStatus } from '../utils/zetupayClient';
 
 interface TechnicianRegistrationFlowProps {
   session: SessionPass;
   onRegistrationComplete: (updatedSession: SessionPass) => void;
   isDirectPass?: boolean;
+  isFreeRegistrationEnabled?: boolean;
 }
 
 export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProps> = ({
   session,
   onRegistrationComplete,
-  isDirectPass = false
+  isDirectPass = false,
+  isFreeRegistrationEnabled = true
 }) => {
+  const effectiveDirectPass = isDirectPass && isFreeRegistrationEnabled;
   // Existing profile values or defaults (blank initial numbers)
   const [name, setName] = useState(session.name !== 'Technician' ? session.name : '');
   const [phone, setPhone] = useState(
@@ -84,14 +87,43 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
     setPortfolioPhotos((prev) => prev.filter((_, i) => i !== idx));
   };
 
-  // Payment state for the Ksh. 150 monthly membership ($1.15 USD)
-  const [paymentStep, setPaymentStep] = useState<'form' | 'processing' | 'success'>('form');
+  // Payment state for the Ksh. 200 monthly membership
+  const [paymentStep, setPaymentStep] = useState<'form' | 'awaiting_pin' | 'processing' | 'success'>('form');
   const [orderId, setOrderId] = useState('');
+  const [paymentKey, setPaymentKey] = useState('');
   const [captureId, setCaptureId] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
   const [validationError, setValidationError] = useState('');
+  const [isCheckingStatus, setIsCheckingStatus] = useState(false);
 
   const MEMBERSHIP_USD = kshToUsd(MEMBERSHIP_PRICE_KSH);
+
+  useEffect(() => {
+    if (paymentStep !== 'awaiting_pin' || !orderId) return;
+
+    let isMounted = true;
+    const interval = setInterval(async () => {
+      try {
+        const res = await checkZetuPayStatus(orderId, paymentKey);
+        if (!isMounted) return;
+        if (res.paid || res.status === 'paid') {
+          clearInterval(interval);
+          const code = res.confirmationCode || res.receiptNumber || orderId;
+          setCaptureId(code);
+          finishMembershipRegistration(orderId, code);
+        } else if (res.status === 'failed') {
+          clearInterval(interval);
+          setPaymentStep('form');
+          setValidationError(res.message || 'M-Pesa payment was cancelled or failed. Please try again.');
+        }
+      } catch {}
+    }, 3000);
+
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
+  }, [paymentStep, orderId, paymentKey]);
 
   const toggleItem = (id: string) => {
     setSelectedItemIds(prev =>
@@ -108,9 +140,14 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
     setSelectedItemIds(prev => Array.from(new Set([...prev, ...idsInCat])));
   };
 
-  const handleSubmitFormAndTriggerPesapal = async (channel: 'mpesa' | 'card' | 'airtel' = 'mpesa') => {
+  const handleSubmitFormAndTriggerZetuPay = async () => {
     if (!name.trim()) {
       setValidationError('Please enter your full name / trade name to proceed.');
+      return;
+    }
+    const cleanPhone = phone.replace(/[^0-9]/g, '');
+    if (!cleanPhone || cleanPhone.length < 9) {
+      setValidationError('Please provide a valid Safaricom M-Pesa phone number to receive the STK Push prompt.');
       return;
     }
     if (!nationalIdOrPassport.trim()) {
@@ -124,54 +161,66 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
     setValidationError('');
 
     setPaymentStep('processing');
-    setStatusMessage(`Connecting to Pesapal for Ksh. ${MEMBERSHIP_PRICE_KSH} monthly membership...`);
+    setStatusMessage(`Sending ZetuPay M-Pesa STK Push for Ksh. ${MEMBERSHIP_PRICE_KSH} to ${phone}...`);
+
+    const regRef = `TECH-MB-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
 
     try {
-      const cleanPhone = phone.replace(/[^0-9]/g, '');
-      const order = await submitPesapalOrder({
-        amountKsh: MEMBERSHIP_PRICE_KSH,
-        description: `Technician 30-Day Monthly Membership (Ksh. ${MEMBERSHIP_PRICE_KSH})`,
-        customerName: name.trim() || session.name,
-        phone: cleanPhone,
-        email: email || undefined,
+      const stkRes = await initiateZetuPayPayment({
+        type: 'technician_reg',
+        phoneNumber: phone.trim(),
+        amount: MEMBERSHIP_PRICE_KSH,
+        reference: regRef,
         role: 'technician',
-        customId: `TECH-MB-${Date.now()}`
+        name: name.trim() || session.name,
+        metadata: {
+          technicianData: {
+            id: 'tech-' + cleanPhone,
+            name: name.trim() || session.name,
+            phone,
+            email,
+            nationalIdOrPassport: nationalIdOrPassport.trim(),
+            location,
+            yearsOfExperience,
+            repairableItemIds: selectedItemIds,
+            portfolioPhotos
+          }
+        }
       });
 
-      const currentTrackingId = order.orderTrackingId;
-      setOrderId(currentTrackingId);
-
-      if (!order.isSimulated && order.redirectUrl) {
-        setStatusMessage('Opening Pesapal checkout for M-Pesa / Card payment (Ksh. 150)...');
-        sessionStorage.setItem('pending_technician_reg', JSON.stringify({
-          orderTrackingId: currentTrackingId,
-          merchantReference: order.merchantReference,
-          name: name.trim() || session.name,
-          phone: cleanPhone,
-          email,
-          nationalIdOrPassport: nationalIdOrPassport.trim(),
-          location,
-          yearsOfExperience,
-          repairableItemIds: selectedItemIds
-        }));
-        window.location.href = order.redirectUrl;
+      if (!stkRes.success) {
+        setPaymentStep('form');
+        setValidationError(stkRes.error || stkRes.message || 'Unable to send ZetuPay M-Pesa STK Push. Please check your phone number.');
         return;
       }
 
-      setStatusMessage('Confirming Pesapal payment and activating 30-day membership...');
-      const statusRes = await checkPesapalStatus(currentTrackingId);
-      const currentCaptureId = statusRes.confirmationCode || `QHX${Math.floor(1000000 + Math.random() * 9000000)}`;
-      setCaptureId(currentCaptureId);
+      setOrderId(stkRes.reference);
+      setPaymentKey(stkRes.paymentKey || '');
+      setStatusMessage(stkRes.message || `Check your phone (${phone}) to approve the payment and enter your M-Pesa PIN.`);
+      setPaymentStep('awaiting_pin');
+    } catch (err: any) {
+      setPaymentStep('form');
+      setValidationError(err?.message || 'Error initiating ZetuPay M-Pesa STK Push. Please try again.');
+    }
+  };
 
-      finishMembershipRegistration(currentTrackingId, currentCaptureId);
-
-    } catch (err) {
-      console.error('Pesapal registration error:', err);
-      const simTrackingId = 'pesa-tech-' + Math.random().toString(36).substring(2, 8).toUpperCase();
-      const simCode = 'QHX' + Math.floor(1000000 + Math.random() * 9000000);
-      setOrderId(simTrackingId);
-      setCaptureId(simCode);
-      finishMembershipRegistration(simTrackingId, simCode);
+  const handleManualCheckStatus = async () => {
+    if (!orderId) return;
+    setIsCheckingStatus(true);
+    try {
+      const statusRes = await checkZetuPayStatus(orderId, paymentKey);
+      if (statusRes.paid || statusRes.status === 'paid') {
+        const code = statusRes.confirmationCode || statusRes.receiptNumber || orderId;
+        setCaptureId(code);
+        finishMembershipRegistration(orderId, code);
+      } else if (statusRes.status === 'failed') {
+        setPaymentStep('form');
+        setValidationError(statusRes.message || 'Payment failed or cancelled. Please try again.');
+      } else {
+        setStatusMessage(statusRes.message || 'Still awaiting M-Pesa PIN confirmation on your phone...');
+      }
+    } finally {
+      setIsCheckingStatus(false);
     }
   };
 
@@ -218,7 +267,7 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
         hourlyRateKsh: 1200,
         phone: phone,
         tools: ['Digital Multimeter', 'Diagnostic Probes', 'Safety Hand Tools'],
-        badges: ['Active Monthly Member', 'ID Verified', 'Highly Qualified Specialist', 'Pesapal Verified'],
+        badges: ['Active Monthly Member', 'ID Verified', 'Highly Qualified Specialist', 'ZetuPay Verified'],
         recentJobs: ['Electrical fault tracing', 'Appliance diagnostic'],
         bio: `Highly qualified technician with ${yearsOfExperience}+ years experience servicing electrical, electronics, and refrigeration systems. ID Verified: ${nationalIdOrPassport.trim()}. Reference: ${capId || ordId}.`,
         isBlocked: false,
@@ -247,7 +296,7 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
         isMonthlyMember: true,
         technicianProfile: profile,
         transactionId: capId || ordId,
-        paymentGateway: 'pesapal'
+        paymentGateway: 'zetupay'
       };
 
       saveSession(finalSession);
@@ -354,7 +403,7 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
         approval_status: 'pending',
         technicianProfile: profile,
         transactionId: 'DIRECT-PASS-' + nationalIdOrPassport.trim(),
-        paymentGateway: 'pesapal'
+        paymentGateway: 'zetupay'
       };
 
       saveSession(finalSession);
@@ -389,7 +438,7 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
                 Technician Registration &amp; Skill Verification
               </h1>
               <p className="text-sm text-slate-600 mt-1">
-                Fill in your technician details and mark every appliance you can repair. Then activate your monthly membership pass (<span className="font-semibold text-slate-900">Ksh. {MEMBERSHIP_PRICE_KSH} / $1.15 USD</span>) via Pesapal (M-Pesa / Card) to unlock direct customer connection details.
+                Fill in your technician details and mark every appliance you can repair. Then activate your monthly membership pass (<span className="font-semibold text-slate-900">Ksh. {MEMBERSHIP_PRICE_KSH} / $1.15 USD</span>) via ZetuPay M-Pesa STK Push to unlock direct customer connection details.
               </p>
             </div>
 
@@ -432,7 +481,7 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
                     <span className="font-mono text-white text-sm">85% of Total Job Fee</span>
                   </div>
                   <p className="text-slate-300 text-[11px] leading-relaxed">
-                    Direct automated disbursement via M-Pesa STK as soon as customer pays through Pesapal upon job completion.
+                    85% technician earnings share is credited directly to your earnings ledger as soon as the customer completes ZetuPay M-Pesa payment upon job completion.
                   </p>
                 </div>
                 <div className="bg-white/5 border border-white/10 rounded-xl p-3 space-y-1">
@@ -457,7 +506,7 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
                   <span>Strict Security Gating: Posted Jobs &amp; Customer Details Protected</span>
                 </div>
                 <p className="text-amber-800 leading-relaxed font-medium">
-                  No technician is permitted to view posted repair jobs, customer names, phone numbers, or residential addresses prior to completing this skill verification registration and paying the <strong className="text-slate-900 font-bold">Ksh. 150 monthly membership fee ($1.15 USD)</strong> renewable monthly via Pesapal (M-Pesa / Card). Once verified, all inbound job orders and customer connection details will be unlocked.
+                  No technician is permitted to view posted repair jobs, customer names, phone numbers, or residential addresses prior to completing this skill verification registration and paying the <strong className="text-slate-900 font-bold">Ksh. {MEMBERSHIP_PRICE_KSH} monthly membership fee (${MEMBERSHIP_USD.toFixed(2)} USD)</strong> renewable monthly via ZetuPay M-Pesa STK Push. Once verified, all inbound job orders and customer connection details will be unlocked.
                 </p>
               </div>
             </div>
@@ -503,7 +552,7 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Email Address (Pesapal Receipt) *
+                    Email Address (Optional)
                   </label>
                   <div className="relative">
                     <Mail className="w-4 h-4 absolute left-3.5 top-3 text-slate-400" />
@@ -709,8 +758,23 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
               </div>
             </div>
 
+            {/* Notice if free entry was requested while disabled */}
+            {isDirectPass && !isFreeRegistrationEnabled && (
+              <div className="mb-4 p-4 bg-amber-500/20 border-2 border-amber-400/80 rounded-2xl text-amber-200 text-xs flex items-start gap-3 shadow-md">
+                <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-black text-amber-300 uppercase tracking-wider text-[11px]">
+                    Admin Notice: Free Direct Entry is Currently Paused
+                  </div>
+                  <p className="text-amber-100 mt-0.5 leading-relaxed">
+                    Administration has configured onboarding to Paid Registration Mode. Please complete the verified Ksh. {MEMBERSHIP_PRICE_KSH} ZetuPay M-Pesa STK Push payment below to be automatically approved and published to the directory.
+                  </p>
+                </div>
+              </div>
+            )}
+
             {/* Section 3: Register as Member or Direct Pass Submit */}
-            {isDirectPass ? (
+            {effectiveDirectPass ? (
               <div className="bg-gradient-to-br from-purple-950 via-slate-900 to-indigo-950 rounded-2xl p-6 sm:p-8 text-white shadow-2xl border-2 border-purple-500/70 space-y-5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div>
@@ -762,7 +826,7 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
                   <div>
                     <div className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 mb-2">
                       <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Pesapal Secured 30-Day Tier</span>
+                      <span>ZetuPay M-Pesa Secured 30-Day Tier</span>
                     </div>
                     <h3 className="text-xl sm:text-2xl font-extrabold tracking-tight">
                       Register as Member (Ksh. {MEMBERSHIP_PRICE_KSH} / Month)
@@ -792,34 +856,70 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
                   </div>
                 )}
 
-                {/* Pesapal Payment Action Buttons */}
-                <div className="pt-2 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* ZetuPay M-Pesa STK Push Action Button */}
+                <div className="pt-2">
                   <button
                     type="button"
-                    onClick={() => handleSubmitFormAndTriggerPesapal('mpesa')}
-                    className="py-4 px-6 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-emerald-600/30 transition-all flex items-center justify-center gap-2 cursor-pointer transform hover:scale-[1.01]"
+                    onClick={handleSubmitFormAndTriggerZetuPay}
+                    className="w-full py-4 px-6 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-emerald-600/30 transition-all flex items-center justify-center gap-2 cursor-pointer transform hover:scale-[1.01]"
                   >
                     <Smartphone className="w-4 h-4 text-emerald-100" />
-                    <span>Pay with M-Pesa / Pesapal · Ksh. {MEMBERSHIP_PRICE_KSH}</span>
+                    <span>Pay with ZetuPay M-Pesa STK Push · Ksh. {MEMBERSHIP_PRICE_KSH}</span>
                     <ArrowRight className="w-4 h-4 ml-auto" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleSubmitFormAndTriggerPesapal('card')}
-                    className="py-4 px-6 bg-slate-900 hover:bg-black text-white font-extrabold text-sm rounded-xl border border-slate-700 transition-all flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    <CreditCard className="w-4 h-4 text-slate-300" />
-                    <span>Visa / Mastercard / Airtel (Pesapal)</span>
                   </button>
                 </div>
 
                 <p className="text-[11px] text-center text-slate-400 mt-2">
-                  Upon payment confirmation via Pesapal M-Pesa, your profile will immediately appear on the certified technician roster and unlock customer contacts.
+                  Upon payment confirmation via ZetuPay M-Pesa STK Push, your profile will immediately appear on the certified technician roster and unlock customer contacts.
                 </p>
               </div>
             )}
 
+          </div>
+        )}
+
+        {paymentStep === 'awaiting_pin' && (
+          <div className="bg-white rounded-2xl p-8 sm:p-10 border border-emerald-200 text-center space-y-5 shadow-md animate-fadeIn max-w-lg mx-auto">
+            <div className="w-16 h-16 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center mx-auto shadow-inner">
+              <Smartphone className="w-8 h-8 animate-pulse" />
+            </div>
+            <div>
+              <span className="text-[10px] font-black uppercase tracking-widest px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                ZetuPay M-Pesa STK Push Sent
+              </span>
+              <h3 className="text-xl font-black text-slate-900 mt-2">
+                Enter M-Pesa PIN on Your Phone
+              </h3>
+              <p className="text-xs text-slate-600 mt-1 max-w-md mx-auto leading-relaxed">
+                {statusMessage || `Check ${phone} for the M-Pesa prompt of Ksh. ${MEMBERSHIP_PRICE_KSH}. Once you enter your PIN, your 30-day membership activates automatically.`}
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 text-xs font-mono text-slate-700 space-y-1 text-left">
+              <div>Reference: <strong>{orderId}</strong></div>
+              <div>Phone: <strong>{phone}</strong></div>
+              <div>Amount: <strong className="text-emerald-700">Ksh. {MEMBERSHIP_PRICE_KSH}</strong></div>
+            </div>
+
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                disabled={isCheckingStatus}
+                onClick={handleManualCheckStatus}
+                className="w-full py-3.5 px-5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-md flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              >
+                {isCheckingStatus ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                <span>I Have Entered My M-Pesa PIN · Confirm Now</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPaymentStep('form')}
+                className="w-full py-2 text-xs text-slate-500 hover:text-slate-800 font-semibold cursor-pointer"
+              >
+                Back / Edit Phone Number
+              </button>
+            </div>
           </div>
         )}
 
@@ -829,7 +929,7 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
               <Loader2 className="w-8 h-8 animate-spin" />
             </div>
             <h3 className="text-xl font-bold text-slate-900">
-              Connecting to Pesapal M-Pesa Gateway...
+              Initiating ZetuPay M-Pesa STK Push...
             </h3>
             <p className="text-sm text-slate-600 max-w-sm mx-auto">
               {statusMessage}
@@ -840,15 +940,15 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
         {paymentStep === 'success' && (
           <div className="bg-white rounded-2xl p-12 border border-slate-200 text-center space-y-4 shadow-xl animate-fadeIn">
             <div className={`w-16 h-16 rounded-2xl flex items-center justify-center mx-auto shadow-inner ${
-              isDirectPass ? 'bg-purple-100 text-purple-600' : 'bg-emerald-100 text-emerald-600'
+              effectiveDirectPass ? 'bg-purple-100 text-purple-600' : 'bg-emerald-100 text-emerald-600'
             }`}>
               <CheckCircle2 className="w-8 h-8" />
             </div>
             <h3 className="text-2xl font-black text-slate-900">
-              {isDirectPass ? 'Direct Pass Request Submitted!' : 'Monthly Membership Activated!'}
+              {effectiveDirectPass ? 'Direct Pass Request Submitted!' : 'Monthly Membership Activated!'}
             </h3>
             <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
-              {isDirectPass ? (
+              {effectiveDirectPass ? (
                 <span>
                   Congratulations! Your technician profile has been saved with <strong className="text-purple-700">zero charges (Ksh. 0)</strong>. The system will permanently remember your National ID / Passport (<span className="font-mono font-bold text-slate-900">{nationalIdOrPassport}</span>). Your request has been sent to the Administrator for approval.
                 </span>
@@ -860,7 +960,7 @@ export const TechnicianRegistrationFlow: React.FC<TechnicianRegistrationFlowProp
             </p>
             {captureId && (
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 font-mono text-xs text-slate-700 max-w-xs mx-auto">
-                {isDirectPass ? 'Direct Pass Key: ' : 'Pesapal Confirmation Code: '}
+                {effectiveDirectPass ? 'Direct Pass Key: ' : 'M-Pesa Confirmation Code: '}
                 <strong>{captureId}</strong>
               </div>
             )}

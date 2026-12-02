@@ -60,15 +60,12 @@ export interface Booking {
   paidAmountUsd?: number;
   paidAt?: number;
   receiptNumber?: string;
-  paymentGateway?: 'pesapal';
-  pesapalOrderTrackingId?: string;
-  pesapalMerchantReference?: string;
-  pesapalConfirmationCode?: string;
-  pesapalPaymentMethod?: string;
-  paymentChannel?: 'mpesa' | 'card' | 'airtel' | 'pesapal';
+  paymentGateway?: 'zetupay';
+  zetupayReference?: string;
+  zetupayConfirmationCode?: string;
+  paymentChannel?: 'mpesa';
   technicianPayoutKsh?: number;
   platformCommissionKsh?: number;
-  disbursementStatus?: 'pending' | 'disbursed_to_technician';
   guaranteeDays?: number;
   guaranteeExpiresAt?: number;
   isCustomBroadcast?: boolean;
@@ -191,7 +188,7 @@ export interface PayoutLedgerEntry {
   platformFee15Ksh: number;
   technicianShare85Ksh: number;
   payoutStatus: 'completed' | 'processing' | 'failed';
-  payoutChannel: 'mpesa_b2c' | 'pesapal_payout';
+  payoutChannel: 'zetupay' | 'mpesa_stk';
   transactionReference: string;
   disbursedAt: number;
   itemSummary: string;
@@ -447,11 +444,6 @@ class SharedDatabase {
   private messages: AdminMessage[] = [];
   private smsLogs: SmsLogEntry[] = [];
   private payoutLedger: PayoutLedgerEntry[] = [];
-  private pesapalConfig: any = {
-    mode: 'live',
-    consumerKey: '',
-    ipnId: ''
-  };
   private pricing: any = {
     inspectionFeeKsh: 1500,
     baseHourlyRateKsh: 1000,
@@ -462,10 +454,10 @@ class SharedDatabase {
     platformSplitPercent: 15,
     customerPassPriceKsh: 50,
     technicianPassPriceKsh: 50,
-    technicianRegistrationPriceKsh: 150,
-    technicianRegPriceKsh: 150,
+    technicianRegistrationPriceKsh: 200,
+    technicianRegPriceKsh: 200,
     technicianLoginFeeKsh: 50,
-    technicianMembershipFeeKsh: 150,
+    technicianMembershipFeeKsh: 200,
     refrigerationGasRefillKsh: 3500,
     commercialMultiplier: 1.8,
     itemPrices: {}
@@ -491,7 +483,7 @@ class SharedDatabase {
       messages: INITIAL_SEED_MESSAGES,
       smsLogs: [],
       payoutLedger: [],
-      pesapalConfig: this.pesapalConfig,
+      zetupayTransactions: {},
       pricing: this.pricing,
       mediaConfig: this.mediaConfig
     };
@@ -506,7 +498,6 @@ class SharedDatabase {
         this.messages = loaded.messages || INITIAL_SEED_MESSAGES;
         this.smsLogs = loaded.smsLogs || [];
         this.payoutLedger = loaded.payoutLedger || [];
-        if (loaded.pesapalConfig) this.pesapalConfig = { ...this.pesapalConfig, ...loaded.pesapalConfig };
         if (loaded.pricing) this.pricing = { ...this.pricing, ...loaded.pricing };
         if (loaded.mediaConfig) this.mediaConfig = { ...this.mediaConfig, ...loaded.mediaConfig };
         this.checkAndEnforcePassExpiry();
@@ -528,7 +519,6 @@ class SharedDatabase {
       messages: this.messages,
       smsLogs: this.smsLogs,
       payoutLedger: this.payoutLedger,
-      pesapalConfig: this.pesapalConfig,
       pricing: this.pricing,
       mediaConfig: this.mediaConfig
     };
@@ -556,16 +546,6 @@ class SharedDatabase {
     return this.mediaConfig;
   }
 
-  public getPesapalConfig() {
-    return this.pesapalConfig;
-  }
-
-  public updatePesapalConfig(cfg: any) {
-    this.pesapalConfig = { ...this.pesapalConfig, ...cfg, updatedAt: Date.now() };
-    this.saveToDisk();
-    this.broadcast('pesapal:config_updated', this.pesapalConfig);
-  }
-
   public getPricing() {
     return this.pricing;
   }
@@ -573,7 +553,7 @@ class SharedDatabase {
   public updatePricing(updates: any) {
     const techSplit = Number(updates.technicianPayoutPercent ?? updates.technicianSplitPercent ?? this.pricing.technicianPayoutPercent ?? 85);
     const platSplit = Number(updates.platformCommissionPercent ?? updates.platformSplitPercent ?? (100 - techSplit));
-    const regFee = Number(updates.technicianRegistrationPriceKsh ?? updates.technicianRegPriceKsh ?? updates.technicianMembershipFeeKsh ?? this.pricing.technicianRegistrationPriceKsh ?? 150);
+    const regFee = Number(updates.technicianRegistrationPriceKsh ?? updates.technicianRegPriceKsh ?? updates.technicianMembershipFeeKsh ?? this.pricing.technicianRegistrationPriceKsh ?? 200);
     const custPass = Number(updates.customerPassPriceKsh ?? this.pricing.customerPassPriceKsh ?? 50);
     const techPass = Number(updates.technicianPassPriceKsh ?? updates.technicianLoginFeeKsh ?? this.pricing.technicianPassPriceKsh ?? 50);
 
@@ -1014,7 +994,7 @@ class SharedDatabase {
     platformFee15Ksh: number;
     technicianShare85Ksh: number;
     payoutStatus?: 'completed' | 'processing' | 'failed';
-    payoutChannel?: 'mpesa_b2c' | 'pesapal_payout';
+    payoutChannel?: 'zetupay' | 'mpesa_stk';
     transactionReference?: string;
     itemSummary?: string;
   }): PayoutLedgerEntry {
@@ -1030,8 +1010,8 @@ class SharedDatabase {
       platformFee15Ksh: params.platformFee15Ksh,
       technicianShare85Ksh: params.technicianShare85Ksh,
       payoutStatus: 'completed',
-      payoutChannel: params.payoutChannel || 'mpesa_b2c',
-      transactionReference: params.transactionReference || ('B2C' + Math.floor(10000000 + Math.random() * 90000000)),
+      payoutChannel: params.payoutChannel || 'zetupay',
+      transactionReference: params.transactionReference || ('ZETU' + Math.floor(10000000 + Math.random() * 90000000)),
       disbursedAt: Date.now(),
       itemSummary: params.itemSummary || 'Repair Workmanship'
     };
@@ -1039,11 +1019,11 @@ class SharedDatabase {
     this.payoutLedger = [entry, ...this.payoutLedger];
     this.saveToDisk();
 
-    // Trigger instant SMS alert to that specific technician for their 85% share
+    // Trigger instant SMS alert to that specific technician for their 85% commission record
     this.sendOfflineSmsAlert(
       params.technicianPhone,
       params.technicianName,
-      `PAYOUT CONFIRMATION: Ksh. ${params.technicianShare85Ksh} disbursed to your M-Pesa (${entry.transactionReference}) for completed Job #${params.bookingId}. (15% platform split retained).`,
+      `EARNINGS CONFIRMED: Ksh. ${params.technicianShare85Ksh} (85% share) recorded for completed Job #${params.bookingId} (${entry.transactionReference}).`,
       'payout_alert'
     );
 

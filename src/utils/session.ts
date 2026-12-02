@@ -11,10 +11,14 @@ import {
   AdminMessage,
   SmsLogEntry,
   PayoutLedgerEntry,
+  OfflineReceiptRecord,
+  UnifiedReceiptData,
+  PriceAdjustmentRecord,
+  AdminAuditLogEntry,
+  ZetuPayPaymentHistoryEntry,
   ADMIN_PASSWORD,
   OFFICE_PHONE_DISPLAY
 } from '../types';
-import { TECHNICIANS_DATA } from '../data/technicians';
 
 const SESSION_STORAGE_KEY = 'homebased_session_pass_v1';
 const BOOKINGS_STORAGE_KEY = 'homebased_bookings_v1';
@@ -22,18 +26,23 @@ const PRICING_STORAGE_KEY = 'homebased_pricing_v1';
 const TECHNICIANS_STORAGE_KEY = 'homebased_technicians_v1';
 const CUSTOMERS_STORAGE_KEY = 'homebased_customers_v1';
 const LOGGED_IN_USERS_STORAGE_KEY = 'homebased_logged_in_users_v1';
+const PAYOUT_LEDGER_STORAGE_KEY = 'homebased_payout_ledger_v1';
+const ADMIN_MESSAGES_STORAGE_KEY = 'homebased_admin_messages_v1';
+const SMS_LOGS_STORAGE_KEY = 'homebased_sms_logs_v1';
+const OFFLINE_RECEIPTS_STORAGE_KEY = 'homebased_offline_receipts_v1';
+const MY_RECEIPTS_STORAGE_KEY = 'homebased_my_receipts_v1';
 
 export const DEFAULT_CUSTOMER_PASS_PRICE_KSH = 50;
 export const DEFAULT_TECHNICIAN_LOGIN_FEE_KSH = 50;
-export const DEFAULT_TECHNICIAN_REG_PRICE_KSH = 150;
-export const DEFAULT_TECHNICIAN_MEMBERSHIP_FEE_KSH = 150;
+export const DEFAULT_TECHNICIAN_REG_PRICE_KSH = 200;
+export const DEFAULT_TECHNICIAN_MEMBERSHIP_FEE_KSH = 200;
 export const DEFAULT_PLATFORM_COMMISSION_PERCENT = 15;
 export const DEFAULT_TECHNICIAN_PAYOUT_PERCENT = 85;
 
 export const PASS_PRICE_KSH = 50;
 export const LOGIN_PASS_PRICE_KSH = 50;
 export const PASS_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours active account per user requirement
-export const MEMBERSHIP_PRICE_KSH = 150; // Ksh. 150 renewable monthly membership
+export const MEMBERSHIP_PRICE_KSH = 200; // Ksh. 200 paid technician membership
 export const MEMBERSHIP_DURATION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 // ==========================================
@@ -70,6 +79,8 @@ export function getStoredPricing(): PricingConfig {
     platformSplitPercent: DEFAULT_PLATFORM_COMMISSION_PERCENT,
     technicianPayoutPercent: DEFAULT_TECHNICIAN_PAYOUT_PERCENT,
     technicianSplitPercent: DEFAULT_TECHNICIAN_PAYOUT_PERCENT,
+    allowFreeTechnicianRegistration: true, // Default: Free Entry Enabled
+    freeTechnicianRegistrationEnabled: true,
     itemPrices: {}
   };
   try {
@@ -89,6 +100,11 @@ export function normalizePricingConfig(config: Partial<PricingConfig>): PricingC
   const techReg = Number(config.technicianRegPriceKsh ?? config.technicianRegistrationPriceKsh ?? fallback.technicianRegPriceKsh ?? 150);
   const custPass = Number(config.customerPassPriceKsh ?? fallback.customerPassPriceKsh ?? 50);
   const techPass = Number(config.technicianPassPriceKsh ?? fallback.technicianPassPriceKsh ?? 50);
+  const allowFree = config.allowFreeTechnicianRegistration !== undefined
+    ? Boolean(config.allowFreeTechnicianRegistration)
+    : (config.freeTechnicianRegistrationEnabled !== undefined
+        ? Boolean(config.freeTechnicianRegistrationEnabled)
+        : (fallback.allowFreeTechnicianRegistration !== undefined ? fallback.allowFreeTechnicianRegistration : true));
 
   return {
     customerPassPriceKsh: custPass,
@@ -99,8 +115,42 @@ export function normalizePricingConfig(config: Partial<PricingConfig>): PricingC
     technicianPayoutPercent: techSplit,
     platformSplitPercent: platSplit,
     platformCommissionPercent: platSplit,
+    allowFreeTechnicianRegistration: allowFree,
+    freeTechnicianRegistrationEnabled: allowFree,
     itemPrices: config.itemPrices || fallback.itemPrices || {}
   };
+}
+
+export function isFreeTechnicianRegEnabled(): boolean {
+  const p = getStoredPricing();
+  return p.allowFreeTechnicianRegistration !== false && p.freeTechnicianRegistrationEnabled !== false;
+}
+
+export async function toggleFreeTechnicianRegistrationOnServer(enabled: boolean): Promise<boolean> {
+  try {
+    const res = await fetch('/api/admin/toggle-free-registration', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled })
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (data.success) {
+      const current = getStoredPricing();
+      const updated = normalizePricingConfig({
+        ...current,
+        allowFreeTechnicianRegistration: Boolean(enabled),
+        freeTechnicianRegistrationEnabled: Boolean(enabled)
+      });
+      localStorage.setItem(PRICING_STORAGE_KEY, JSON.stringify(updated));
+      window.dispatchEvent(new CustomEvent('app_data_sync', { detail: { type: 'pricing_updated', pricing: updated } }));
+      window.dispatchEvent(new Event('storage'));
+      return true;
+    }
+  } catch (err) {
+    console.warn('Error toggling free registration on server:', err);
+  }
+  return false;
 }
 
 export async function fetchPricingFromServer(): Promise<PricingConfig | null> {
@@ -197,19 +247,10 @@ export function getStoredTechnicians(): Technician[] {
   try {
     const raw = localStorage.getItem(TECHNICIANS_STORAGE_KEY);
     if (!raw) {
-      // Initialize with default verified technicians with active membership and visible status
-      const seeded: Technician[] = TECHNICIANS_DATA.map(t => ({
-        ...t,
-        isMonthlyMember: true,
-        isVisibleToCustomers: true,
-        pass_status: 'active' as const,
-        pass_expiry_date: Date.now() + 30 * 24 * 60 * 60 * 1000,
-        memberExpiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000
-      }));
-      localStorage.setItem(TECHNICIANS_STORAGE_KEY, JSON.stringify(seeded));
-      return seeded;
+      return [];
     }
     const parsed: Technician[] = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
     return parsed.map(t => ({
       ...t,
       isMonthlyMember: t.isMonthlyMember ?? true,
@@ -219,14 +260,7 @@ export function getStoredTechnicians(): Technician[] {
       memberExpiresAt: t.memberExpiresAt || (Date.now() + 30 * 24 * 60 * 60 * 1000)
     }));
   } catch {
-    return TECHNICIANS_DATA.map(t => ({
-      ...t,
-      isMonthlyMember: true,
-      isVisibleToCustomers: true,
-      pass_status: 'active' as const,
-      pass_expiry_date: Date.now() + 30 * 24 * 60 * 60 * 1000,
-      memberExpiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000
-    }));
+    return [];
   }
 }
 
@@ -711,7 +745,7 @@ const DEFAULT_LOGGED_IN_USERS: ActiveLoggedInUser[] = [
     phone: '+254 712 345 678',
     loggedInAt: Date.now() - 2 * 3600 * 1000,
     activeUntil: Date.now() + 22 * 3600 * 1000,
-    transactionId: 'PESAPAL-KIMANI78',
+    transactionId: 'ZETU-KIMANI78',
     paymentChannel: 'mpesa',
     amountPaidKsh: 50,
     location: 'Nairobi - Kilimani',
@@ -725,7 +759,7 @@ const DEFAULT_LOGGED_IN_USERS: ActiveLoggedInUser[] = [
     phone: '+254 722 841 930',
     loggedInAt: Date.now() - 4 * 3600 * 1000,
     activeUntil: Date.now() + 20 * 3600 * 1000,
-    transactionId: 'PESAPAL-MWANGI93',
+    transactionId: 'ZETU-MWANGI93',
     paymentChannel: 'mpesa',
     amountPaidKsh: 50,
     location: 'Nairobi - Westlands',
@@ -739,7 +773,7 @@ const DEFAULT_LOGGED_IN_USERS: ActiveLoggedInUser[] = [
     phone: '+254 713 592 108',
     loggedInAt: Date.now() - 1 * 3600 * 1000,
     activeUntil: Date.now() + 23 * 3600 * 1000,
-    transactionId: 'PESAPAL-OCHIENG08',
+    transactionId: 'ZETU-OCHIENG08',
     paymentChannel: 'mpesa',
     amountPaidKsh: 50,
     location: 'Nairobi - Kilimani',
@@ -873,16 +907,18 @@ export async function validatePassWithServer(phoneOrId: string, role?: string): 
     if (!res.ok) return null;
     const data = await res.json();
     if (data.success && data.hasActivePass) {
+      const rawRole = String(data.role || role || 'customer');
+      const resolvedRole: UserRole = rawRole === 'technician' ? 'technician' : rawRole === 'admin' ? 'admin' : 'customer';
       return {
         hasActivePass: true,
-        role: (data.role as UserRole) || 'technician',
+        role: resolvedRole,
         name: data.name || '',
         phone: data.phone || phoneOrId,
         nationalIdOrPassport: data.nationalIdOrPassport,
         activeUntil: data.pass_expiry_date || (Date.now() + 365 * 24 * 3600 * 1000),
         remainingHours: data.remainingHours || 8760,
         source: data.source || (data.is_direct_pass ? 'Technician Direct Pass (ID Verified)' : 'Server Verified Pass'),
-        isMonthlyMember: Boolean(data.role === 'technician' || data.technician?.isMonthlyMember),
+        isMonthlyMember: resolvedRole === 'technician' && Boolean(data.role === 'technician' || data.technician?.isMonthlyMember),
         is_direct_pass: Boolean(data.is_direct_pass),
         approval_status: data.approval_status || (data.is_direct_pass ? 'pending' : 'approved'),
         technician: data.technician
@@ -968,14 +1004,18 @@ export function findActivePassByPhone(phone: string, preferredRole?: UserRole): 
   if (digits.length < 6) return null;
 
   const now = Date.now();
+  const targetRole: UserRole | undefined = preferredRole
+    ? ((preferredRole as string) === 'client' ? 'customer' : preferredRole)
+    : undefined;
 
-  // 1. Current stored session
+  // 1. Current stored session (respect role if preferredRole is specified)
   const current = getStoredSession();
   if (current && current.activeUntil > now) {
-    if (phonesMatch(current.phone, phone)) {
+    const currentRole: UserRole = (current.role as string) === 'client' ? 'customer' : current.role;
+    if (phonesMatch(current.phone, phone) && (!targetRole || currentRole === targetRole)) {
       return {
         hasActivePass: true,
-        role: current.role,
+        role: currentRole,
         name: current.name,
         phone: current.phone,
         activeUntil: current.activeUntil,
@@ -985,15 +1025,17 @@ export function findActivePassByPhone(phone: string, preferredRole?: UserRole): 
     }
   }
 
-  // 2. Active Logged-in Users list
+  // 2. Active Logged-in Users list (respect role if preferredRole is specified)
   const loggedUsers = getStoredLoggedInUsers();
   const matchedLogged = loggedUsers.find(u => {
-    return phonesMatch(u.phone, phone) && u.activeUntil > now && u.isActive !== false;
+    const uRole: UserRole = (u.role as string) === 'client' ? 'customer' : u.role;
+    return phonesMatch(u.phone, phone) && u.activeUntil > now && u.isActive !== false && (!targetRole || uRole === targetRole);
   });
   if (matchedLogged) {
+    const resolvedLoggedRole: UserRole = (matchedLogged.role as string) === 'client' ? 'customer' : matchedLogged.role;
     return {
       hasActivePass: true,
-      role: matchedLogged.role,
+      role: resolvedLoggedRole,
       name: matchedLogged.name,
       phone: matchedLogged.phone,
       activeUntil: matchedLogged.activeUntil,
@@ -1002,45 +1044,49 @@ export function findActivePassByPhone(phone: string, preferredRole?: UserRole): 
     };
   }
 
-  // 3. Customers directory
-  const customers = getStoredCustomers();
-  const matchedCustomer = customers.find(c => {
-    return phonesMatch(c.phone, phone) && !c.isBlocked && c.activeUntil && c.activeUntil > now;
-  });
-  if (matchedCustomer) {
-    return {
-      hasActivePass: true,
-      role: 'customer',
-      name: matchedCustomer.name,
-      phone: matchedCustomer.phone,
-      activeUntil: matchedCustomer.activeUntil!,
-      remainingHours: Math.max(1, Math.round((matchedCustomer.activeUntil! - now) / 3600000)),
-      source: 'Verified Customer Pass'
-    };
+  // 3. Customers directory (when not strictly looking up technician)
+  if (targetRole !== 'technician') {
+    const customers = getStoredCustomers();
+    const matchedCustomer = customers.find(c => {
+      return phonesMatch(c.phone, phone) && !c.isBlocked && c.activeUntil && c.activeUntil > now;
+    });
+    if (matchedCustomer) {
+      return {
+        hasActivePass: true,
+        role: 'customer',
+        name: matchedCustomer.name,
+        phone: matchedCustomer.phone,
+        activeUntil: matchedCustomer.activeUntil!,
+        remainingHours: Math.max(1, Math.round((matchedCustomer.activeUntil! - now) / 3600000)),
+        source: 'Verified Customer Pass'
+      };
+    }
   }
 
-  // 4. Technicians directory
-  const techs = getStoredTechnicians();
-  const matchedTech = techs.find(t => {
-    const isMemberActive = (t.pass_status === 'active' || t.pass_status === 'free_pass' || t.isMonthlyMember || (t.memberExpiresAt && t.memberExpiresAt > now));
-    const notExpired = !t.pass_expiry_date || t.pass_expiry_date > now;
-    return phonesMatch(t.phone, phone) && !t.isBlocked && isMemberActive && notExpired;
-  });
-  if (matchedTech) {
-    const activeUntil = matchedTech.pass_expiry_date || (matchedTech.memberExpiresAt && matchedTech.memberExpiresAt > now
-      ? matchedTech.memberExpiresAt
-      : now + MEMBERSHIP_DURATION_MS);
-    return {
-      hasActivePass: true,
-      role: 'technician',
-      name: matchedTech.name,
-      phone: matchedTech.phone,
-      activeUntil,
-      remainingHours: Math.max(1, Math.round((activeUntil - now) / 3600000)),
-      source: 'Verified Technician Membership (30-Day)',
-      isMonthlyMember: true,
-      technician: matchedTech
-    };
+  // 4. Technicians directory (strictly skip when customer is logging in)
+  if (targetRole !== 'customer') {
+    const techs = getStoredTechnicians();
+    const matchedTech = techs.find(t => {
+      const isMemberActive = (t.pass_status === 'active' || t.pass_status === 'free_pass' || t.isMonthlyMember || (t.memberExpiresAt && t.memberExpiresAt > now));
+      const notExpired = !t.pass_expiry_date || t.pass_expiry_date > now;
+      return phonesMatch(t.phone, phone) && !t.isBlocked && isMemberActive && notExpired;
+    });
+    if (matchedTech) {
+      const activeUntil = matchedTech.pass_expiry_date || (matchedTech.memberExpiresAt && matchedTech.memberExpiresAt > now
+        ? matchedTech.memberExpiresAt
+        : now + MEMBERSHIP_DURATION_MS);
+      return {
+        hasActivePass: true,
+        role: 'technician',
+        name: matchedTech.name,
+        phone: matchedTech.phone,
+        activeUntil,
+        remainingHours: Math.max(1, Math.round((activeUntil - now) / 3600000)),
+        source: 'Verified Technician Membership (30-Day)',
+        isMonthlyMember: true,
+        technician: matchedTech
+      };
+    }
   }
 
   return null;
@@ -1065,7 +1111,7 @@ export function clearSession(): void {
 export function createActiveSession(role: UserRole, phone: string, name: string): SessionPass {
   const now = Date.now();
   const activeUntil = now + PASS_DURATION_MS;
-  const transactionId = 'PESAPAL-' + Math.random().toString(36).substring(2, 8).toUpperCase() + Math.floor(100 + Math.random() * 900);
+  const transactionId = 'ZETU-' + Math.random().toString(36).substring(2, 8).toUpperCase() + Math.floor(100 + Math.random() * 900);
 
   const session: SessionPass = {
     role,
@@ -1075,7 +1121,7 @@ export function createActiveSession(role: UserRole, phone: string, name: string)
     phone,
     name: name.trim() || (role === 'customer' ? 'Customer' : 'Technician'),
     active: true,
-    paymentGateway: 'pesapal',
+    paymentGateway: 'zetupay',
     amountPaidKsh: PASS_PRICE_KSH
   };
 
@@ -1175,7 +1221,37 @@ export function verifyAdminPassword(inputPassword: string): boolean {
   return inputPassword === ADMIN_PASSWORD;
 }
 
-export function createAdminSession(adminName: string = 'Super Administrator'): SessionPass {
+export async function authenticateAdminWithServer(
+  password: string,
+  adminName: string = 'Super Administrator'
+): Promise<{ success: boolean; token?: string; name?: string; error?: string }> {
+  try {
+    const res = await fetch('/api/admin/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password, adminName })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success || !data.token) {
+      return {
+        success: false,
+        error: data.error || `Administrator authentication failed (HTTP ${res.status})`
+      };
+    }
+    return {
+      success: true,
+      token: String(data.token),
+      name: data.admin?.name || adminName
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Network error authenticating administrator.'
+    };
+  }
+}
+
+export function createAdminSession(adminName: string = 'Super Administrator', adminToken?: string): SessionPass {
   const now = Date.now();
   const activeUntil = now + (24 * 60 * 60 * 1000); // 24 hours administrative access
   const session: SessionPass = {
@@ -1185,10 +1261,22 @@ export function createAdminSession(adminName: string = 'Super Administrator'): S
     transactionId: 'ADM-' + Math.random().toString(36).substring(2, 8).toUpperCase(),
     phone: OFFICE_PHONE_DISPLAY,
     name: adminName.trim() || 'Super Administrator',
-    active: true
+    active: true,
+    adminToken
   };
   saveSession(session);
   return session;
+}
+
+export function getAdminAuthHeaders(): Record<string, string> {
+  const session = getStoredSession();
+  if (session?.role === 'admin' && session.adminToken) {
+    return {
+      'Content-Type': 'application/json',
+      'x-admin-token': session.adminToken
+    };
+  }
+  return { 'Content-Type': 'application/json' };
 }
 
 export function saveTechnicianProfileToSession(profile: TechnicianProfile): SessionPass | null {
@@ -1303,14 +1391,14 @@ export function updateBookingStatus(bookingId: string, status: Booking['status']
 }
 
 /**
- * Marks booking as paid.
+ * Marks booking as paid via ZetuPay M-Pesa STK Push.
  * Crucial Business Rule:
- * "Once customer pays via Pesapal (M-Pesa/Card), 85% is allocated to technician payout directly and 15% retained for platform commission. Produce receipt for customer with guarantee stamp of 30 days."
+ * "Once customer pays via ZetuPay M-Pesa, 85% is allocated to technician earnings and 15% retained for platform commission. Produce receipt for customer with guarantee stamp of 30 days."
  */
 export function markBookingPaid(
   bookingId: string,
   amountKsh: number,
-  gateway: 'pesapal' = 'pesapal',
+  gateway: 'zetupay' = 'zetupay',
   ref?: string,
   payerEmail?: string
 ): { updatedBookings: Booking[]; receiptCode: string; technicianPayoutKsh: number; platformCommissionKsh: number } {
@@ -1321,7 +1409,7 @@ export function markBookingPaid(
   const technicianPayoutKsh = Math.round(amountKsh * techRatio);
   const platformCommissionKsh = Math.round(amountKsh * platRatio);
 
-  const receiptCode = ref || ('PESAPAL-' + Math.random().toString(36).substring(2, 8).toUpperCase());
+  const receiptCode = ref || ('ZETU-' + Math.random().toString(36).substring(2, 8).toUpperCase());
   const existing = getStoredBookings();
   const now = Date.now();
   const guaranteeExpiresAt = now + 30 * 24 * 60 * 60 * 1000; // 30 Days Workmanship Guarantee
@@ -1336,12 +1424,12 @@ export function markBookingPaid(
         paidAt: now,
         technicianPayoutKsh,
         platformCommissionKsh,
-        disbursementStatus: 'disbursed_to_technician' as const,
         guaranteeDays: 30,
         guaranteeExpiresAt,
         receiptNumber: receiptCode,
-        paymentGateway: 'pesapal' as const,
-        pesapalConfirmationCode: ref,
+        paymentGateway: gateway,
+        paymentChannel: 'mpesa' as const,
+        zetupayConfirmationCode: ref,
         payerEmail,
       };
     }
@@ -1393,9 +1481,24 @@ export async function fetchServerSync(): Promise<{
   customers: CustomerRecord[];
   loggedInUsers: ActiveLoggedInUser[];
   pricing?: PricingConfig;
+  payoutLedger?: PayoutLedgerEntry[];
 } | null> {
   try {
-    const res = await fetch('/api/sync');
+    const curSession = getStoredSession();
+    const params = new URLSearchParams();
+    if (curSession && curSession.active) {
+      params.set('role', curSession.role);
+      if (curSession.phone) params.set('phone', curSession.phone);
+      if (curSession.name) params.set('name', curSession.name);
+      if (curSession.technicianProfile?.name) params.set('name', curSession.technicianProfile.name);
+    }
+
+    const qs = params.toString();
+    const headers: Record<string, string> = {};
+    if (curSession?.role === 'admin' && curSession.adminToken) {
+      headers['x-admin-token'] = curSession.adminToken;
+    }
+    const res = await fetch(`/api/sync${qs ? `?${qs}` : ''}`, { headers });
     if (!res.ok) return null;
     const data = await res.json();
     if (data.success) {
@@ -1414,6 +1517,12 @@ export async function fetchServerSync(): Promise<{
       if (Array.isArray(data.loggedInUsers)) {
         localStorage.setItem(LOGGED_IN_USERS_STORAGE_KEY, JSON.stringify(data.loggedInUsers));
       }
+      if (Array.isArray(data.offlineReceipts)) {
+        localStorage.setItem(OFFLINE_RECEIPTS_STORAGE_KEY, JSON.stringify(data.offlineReceipts));
+      }
+      if (Array.isArray(data.myReceipts)) {
+        localStorage.setItem(MY_RECEIPTS_STORAGE_KEY, JSON.stringify(data.myReceipts));
+      }
       if (data.pricing) {
         const normalized = normalizePricingConfig(data.pricing);
         localStorage.setItem(PRICING_STORAGE_KEY, JSON.stringify(normalized));
@@ -1426,7 +1535,14 @@ export async function fetchServerSync(): Promise<{
           localStorage.setItem(FEATURED_VIDEO_STORAGE_KEY, JSON.stringify(data.mediaConfig.featuredVideo));
         }
       }
-      window.dispatchEvent(new CustomEvent('app_data_sync', { detail: { type: 'server_synced', timestamp: data.timestamp } }));
+      if (Array.isArray(data.payoutLedger)) {
+        if (curSession?.role === 'technician') {
+          localStorage.setItem('homebased_technician_payouts_v1', JSON.stringify(data.payoutLedger));
+        } else if (curSession?.role === 'admin') {
+          localStorage.setItem('homebased_payout_ledger_v1', JSON.stringify(data.payoutLedger));
+        }
+      }
+      window.dispatchEvent(new CustomEvent('app_data_sync', { detail: { type: 'server_synced', timestamp: data.timestamp, data } }));
       return data;
     }
   } catch (err) {
@@ -1442,6 +1558,7 @@ class SharedSyncHub {
   private pollInterval: any = null;
   private isStarted = false;
   private sseRetryTimeout: any = null;
+  private sseDisabledForServerless = false;
 
   public subscribe(callback: () => void): () => void {
     this.subscribers.add(callback);
@@ -1466,7 +1583,7 @@ class SharedSyncHub {
   }
 
   private connectSSE() {
-    if (!this.isStarted || typeof window === 'undefined' || !('EventSource' in window)) return;
+    if (!this.isStarted || this.sseDisabledForServerless || typeof window === 'undefined' || !('EventSource' in window)) return;
     if (this.eventSource) {
       try { this.eventSource.close(); } catch {}
       this.eventSource = null;
@@ -1474,6 +1591,19 @@ class SharedSyncHub {
 
     try {
       this.eventSource = new EventSource('/api/events');
+
+      this.eventSource.addEventListener('connected', (e: MessageEvent) => {
+        try {
+          const payload = JSON.parse(e.data || '{}');
+          if (payload?.status === 'serverless-poll') {
+            this.sseDisabledForServerless = true;
+            if (this.eventSource) {
+              try { this.eventSource.close(); } catch {}
+              this.eventSource = null;
+            }
+          }
+        } catch {}
+      });
 
       this.eventSource.onmessage = (e) => {
         try {
@@ -1493,9 +1623,10 @@ class SharedSyncHub {
 
       const sseEventNames = [
         'booking:created', 'booking:updated', 'job:claimed', 'job:dispatched',
-        'job:completed', 'technician:updated', 'technician:deleted',
+        'job:completed', 'technician:updated', 'technician:approved', 'technician:deleted',
         'message:new', 'sms:logged', 'payout:completed', 'customer:updated',
         'user:login', 'pricing:updated', 'pricing_updated', 'showcase:updated',
+        'offline_receipt:created', 'offline_receipt:updated', 'offline_receipt:paid', 'audit:logged',
         'sync', 'booking_created', 'booking_updated', 'technician_registered', 'technicians_updated'
       ];
 
@@ -1508,6 +1639,7 @@ class SharedSyncHub {
           try { this.eventSource.close(); } catch {}
           this.eventSource = null;
         }
+        if (this.sseDisabledForServerless) return;
         // Retry gently after 10s without thrashing
         if (this.isStarted && !this.sseRetryTimeout) {
           this.sseRetryTimeout = setTimeout(() => {
@@ -1670,7 +1802,8 @@ export async function completeMarketplaceJob(bookingId: string): Promise<Booking
   try {
     const res = await fetch(`/api/jobs/${encodeURIComponent(bookingId)}/complete`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' }
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ redirectUrl: 'https://hbelectronics.co.ke' })
     });
     if (!res.ok) return null;
     const data = await res.json();
@@ -1754,32 +1887,45 @@ export async function fetchPayoutLedger(): Promise<PayoutLedgerEntry[]> {
   }
 }
 
-export async function disburseSingleTechnicianPayout(payload: {
-  bookingId: string;
-  technicianId: string;
-  technicianName: string;
-  technicianPhone: string;
-  customerName: string;
-  customerPhone: string;
-  totalAmountKsh: number;
-  itemSummary?: string;
-}): Promise<PayoutLedgerEntry | null> {
+/**
+ * Isolated Technician Payout Ledger Helper
+ * Strictly queries records matching the specific technician's ID, phone number, or name.
+ */
+export async function fetchTechnicianPayoutLedger(
+  technicianId?: string,
+  phone?: string,
+  name?: string
+): Promise<PayoutLedgerEntry[]> {
   try {
-    const res = await fetch('/api/payouts/disburse', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    if (!res.ok) return null;
+    const params = new URLSearchParams();
+    if (technicianId) params.append('technicianId', technicianId);
+    if (phone) params.append('phone', phone);
+    if (name) params.append('name', name);
+
+    const res = await fetch(`/api/technician/payouts?${params.toString()}`);
+    if (!res.ok) return [];
     const data = await res.json();
-    if (data.success && data.payout) {
-      window.dispatchEvent(new CustomEvent('app_data_sync', { detail: { type: 'payout:completed', payout: data.payout } }));
-      return data.payout;
+    if (data.success && Array.isArray(data.payouts)) {
+      localStorage.setItem('homebased_technician_payouts_v1', JSON.stringify(data.payouts));
+      return data.payouts;
     }
-  } catch (e) {
-    console.warn('Error disbursing payout:', e);
+    return [];
+  } catch {
+    try {
+      const cached = localStorage.getItem('homebased_technician_payouts_v1');
+      if (cached) return JSON.parse(cached);
+    } catch {}
+    return [];
   }
-  return null;
+}
+
+export function getStoredTechnicianPayouts(): PayoutLedgerEntry[] {
+  try {
+    const cached = localStorage.getItem('homebased_technician_payouts_v1');
+    return cached ? JSON.parse(cached) : [];
+  } catch {
+    return [];
+  }
 }
 
 // ==========================================
@@ -2028,5 +2174,443 @@ export async function triggerRebuildZipArchive(): Promise<{ downloadUrl: string;
     return null;
   }
 }
+
+/**
+ * Double-confirmed wipe of test customer bookings, orders, and payout history.
+ * Preserves approved technician accounts, user credentials, admin privileges, and configurations.
+ */
+export async function resetSystemTestDataOnServer(confirmation: string = 'RESET'): Promise<{
+  success: boolean;
+  message?: string;
+  error?: string;
+  bookingsCleared?: number;
+  payoutsCleared?: number;
+}> {
+  try {
+    const res = await fetch('/api/admin/reset-system-data', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmation })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      // Clear test bookings and payout caches locally while preserving active admin session and approved technicians
+      localStorage.removeItem(BOOKINGS_STORAGE_KEY);
+      localStorage.removeItem(PAYOUT_LEDGER_STORAGE_KEY);
+      localStorage.removeItem(ADMIN_MESSAGES_STORAGE_KEY);
+      localStorage.removeItem(SMS_LOGS_STORAGE_KEY);
+
+      // Trigger cross-window and app sync
+      window.dispatchEvent(new CustomEvent('app_data_sync', { detail: { type: 'system_reset' } }));
+      window.dispatchEvent(new Event('storage'));
+      return data;
+    }
+    return { success: false, error: data.error || 'Failed to wipe test data' };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Network error reaching server' };
+  }
+}
+
+/**
+ * Triggers an automated M-Pesa STK Push prompt via ZetuPay to the customer's phone for a completed repair
+ */
+export async function triggerCustomerStkPush(bookingId: string, amountKsh?: number, phone?: string): Promise<{
+  success: boolean;
+  reference?: string;
+  transactionId?: string;
+  stkPushInitiated?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`/api/jobs/${encodeURIComponent(bookingId)}/trigger-stk-push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        amountKsh,
+        phone,
+        phoneNumber: phone,
+        redirectUrl: 'https://hbelectronics.co.ke'
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      return { success: false, error: data.error || data.message || 'Failed to trigger ZetuPay STK push' };
+    }
+    return data;
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  }
+}
+
+// ==========================================
+// ADMIN PRICE ADJUSTMENT, OFFLINE RECEIPTS & CUSTOMER MY RECEIPTS HELPERS
+// ==========================================
+export function getStoredOfflineReceipts(): OfflineReceiptRecord[] {
+  try {
+    const raw = localStorage.getItem(OFFLINE_RECEIPTS_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function getStoredMyReceipts(): UnifiedReceiptData[] {
+  try {
+    const raw = localStorage.getItem(MY_RECEIPTS_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function adjustBookingPriceOnServer(
+  bookingId: string,
+  payload: {
+    newPriceKsh?: number;
+    additionalChargesKsh?: number;
+    discountKsh?: number;
+    reason: string;
+    adjustmentMode?: 'revision' | 'additional_charge' | 'refund';
+    mode?: 'pre_payment_revision' | 'revision' | 'additional_charge' | 'refund';
+    notifyChannels?: ('website' | 'whatsapp' | 'sms')[];
+    notificationChannels?: ('website' | 'whatsapp' | 'sms')[];
+  }
+): Promise<{
+  success: boolean;
+  booking?: Booking;
+  adjustment?: PriceAdjustmentRecord;
+  whatsappUrl?: string;
+  whatsappShareText?: string;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`/api/admin/bookings/${encodeURIComponent(bookingId)}/adjust-price`, {
+      method: 'POST',
+      headers: getAdminAuthHeaders(),
+      body: JSON.stringify({
+        ...payload,
+        adjustmentMode: payload.adjustmentMode || (payload.mode === 'pre_payment_revision' ? 'revision' : payload.mode),
+        notifyChannels: payload.notifyChannels || payload.notificationChannels
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      return {
+        success: false,
+        unauthorized: res.status === 401,
+        error: data.error || `Failed to adjust price (HTTP ${res.status})`
+      };
+    }
+    if (data.booking) {
+      const existing = getStoredBookings();
+      const updated = existing.map((b) => (b.id === bookingId ? data.booking : b));
+      localStorage.setItem(BOOKINGS_STORAGE_KEY, JSON.stringify(updated));
+      window.dispatchEvent(new CustomEvent('app_data_sync', { detail: { type: 'booking_updated', booking: data.booking } }));
+    }
+    return data;
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error adjusting job price' };
+  }
+}
+
+export async function sendSupplementalStkOnServer(
+  bookingId: string,
+  adjustmentId: string,
+  phoneNumber?: string
+): Promise<{
+  success: boolean;
+  reference?: string;
+  paymentKey?: string;
+  message?: string;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`/api/admin/bookings/${encodeURIComponent(bookingId)}/send-supplemental-stk`, {
+      method: 'POST',
+      headers: getAdminAuthHeaders(),
+      body: JSON.stringify({ adjustmentId, phoneNumber })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      return {
+        success: false,
+        unauthorized: res.status === 401,
+        error: data.error || data.message || `Failed to send supplemental STK Push (HTTP ${res.status})`
+      };
+    }
+    return data;
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error sending M-Pesa prompt' };
+  }
+}
+
+export async function createOfflineReceiptOnServer(payload: {
+  customerName: string;
+  customerPhone: string;
+  customerLocation: string;
+  applianceName: string;
+  customAppliance?: string;
+  repairDescription: string;
+  technicianName: string;
+  technicianPhone: string;
+  labourChargeKsh: number;
+  partsChargeKsh: number;
+  additionalChargeKsh: number;
+  discountKsh?: number;
+}): Promise<{
+  success: boolean;
+  offlineReceipt?: OfflineReceiptRecord;
+  shareUrl?: string;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/admin/offline-receipts', {
+      method: 'POST',
+      headers: getAdminAuthHeaders(),
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      return {
+        success: false,
+        unauthorized: res.status === 401,
+        error: data.error || `Failed to create offline receipt (HTTP ${res.status})`
+      };
+    }
+    if (data.offlineReceipt) {
+      const current = getStoredOfflineReceipts();
+      const updated = [data.offlineReceipt, ...current.filter((r) => r.id !== data.offlineReceipt.id)];
+      localStorage.setItem(OFFLINE_RECEIPTS_STORAGE_KEY, JSON.stringify(updated));
+      window.dispatchEvent(new CustomEvent('app_data_sync', { detail: { type: 'offline_receipt_created', offlineReceipt: data.offlineReceipt } }));
+    }
+    return data;
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error creating offline receipt' };
+  }
+}
+
+export async function sendOfflineReceiptStkOnServer(
+  offlineReceiptId: string,
+  phoneNumber?: string,
+  forceRetry: boolean = false
+): Promise<{
+  success: boolean;
+  offlineReceipt?: OfflineReceiptRecord;
+  reference?: string;
+  paymentKey?: string;
+  status?: string;
+  message?: string;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`/api/admin/offline-receipts/${encodeURIComponent(offlineReceiptId)}/send-stk-push`, {
+      method: 'POST',
+      headers: getAdminAuthHeaders(),
+      body: JSON.stringify({ phoneNumber, forceRetry })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      return {
+        success: false,
+        offlineReceipt: data.offlineReceipt,
+        unauthorized: res.status === 401,
+        error: data.error || data.message || `Failed to send M-Pesa STK Push (HTTP ${res.status})`
+      };
+    }
+    if (data.offlineReceipt) {
+      const current = getStoredOfflineReceipts();
+      const updated = current.map((r) => (r.id === offlineReceiptId ? data.offlineReceipt : r));
+      localStorage.setItem(OFFLINE_RECEIPTS_STORAGE_KEY, JSON.stringify(updated));
+    }
+    return data;
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error initiating M-Pesa prompt' };
+  }
+}
+
+export async function fetchAdminReceiptsOverviewOnServer(): Promise<{
+  success: boolean;
+  receipts?: UnifiedReceiptData[];
+  offlineReceipts?: OfflineReceiptRecord[];
+  priceAdjustments?: PriceAdjustmentRecord[];
+  paymentHistory?: ZetuPayPaymentHistoryEntry[];
+  auditLogs?: AdminAuditLogEntry[];
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/admin/receipts-overview', {
+      headers: getAdminAuthHeaders()
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      return {
+        success: false,
+        unauthorized: res.status === 401,
+        error: data.error || `Failed to load receipts overview (HTTP ${res.status})`
+      };
+    }
+    if (Array.isArray(data.offlineReceipts)) {
+      localStorage.setItem(OFFLINE_RECEIPTS_STORAGE_KEY, JSON.stringify(data.offlineReceipts));
+    }
+    return data;
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error loading receipts overview' };
+  }
+}
+
+export async function sendReceiptWhatsAppOnServer(
+  receiptNumber: string,
+  customNote?: string
+): Promise<{
+  success: boolean;
+  providerConfigured?: boolean;
+  deliveredViaApi?: boolean;
+  whatsappMessageId?: string;
+  apiError?: string;
+  whatsappUrl?: string;
+  receiptLink?: string;
+  messageText?: string;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/admin/receipts/send-whatsapp', {
+      method: 'POST',
+      headers: getAdminAuthHeaders(),
+      body: JSON.stringify({ receiptNumber, customNote })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      return {
+        success: false,
+        unauthorized: res.status === 401,
+        error: data.error || `WhatsApp dispatch failed (HTTP ${res.status})`
+      };
+    }
+    return data;
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error sending receipt via WhatsApp' };
+  }
+}
+
+export async function fetchCustomerReceiptsOnServer(phone: string): Promise<UnifiedReceiptData[]> {
+  if (!phone || !phone.trim()) return getStoredMyReceipts();
+  try {
+    const res = await fetch(`/api/receipts/my?phone=${encodeURIComponent(phone.trim())}`);
+    if (!res.ok) return getStoredMyReceipts();
+    const data = await res.json().catch(() => ({}));
+    if (data.success && Array.isArray(data.receipts)) {
+      localStorage.setItem(MY_RECEIPTS_STORAGE_KEY, JSON.stringify(data.receipts));
+      return data.receipts;
+    }
+  } catch {}
+  return getStoredMyReceipts();
+}
+
+export async function fetchPublicReceiptOnServer(
+  receiptNumber: string,
+  token?: string,
+  phone?: string
+): Promise<{ success: boolean; receipt?: UnifiedReceiptData; error?: string }> {
+  try {
+    const params = new URLSearchParams();
+    if (token) params.set('token', token);
+    if (phone) params.set('phone', phone);
+    const qs = params.toString();
+    const res = await fetch(`/api/receipts/public/${encodeURIComponent(receiptNumber)}${qs ? `?${qs}` : ''}`, {
+      headers: getAdminAuthHeaders()
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success || !data.receipt) {
+      return { success: false, error: data.error || `Unable to retrieve receipt (HTTP ${res.status})` };
+    }
+    return { success: true, receipt: data.receipt };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error loading receipt' };
+  }
+}
+
+// ==========================================
+// ADMIN PHONE BOOK & RECENT CALLS NEON SYNC
+// ==========================================
+export async function fetchAdminPhoneBookOnServer(): Promise<{
+  success: boolean;
+  contacts?: any[];
+  recentCalls?: any[];
+}> {
+  try {
+    const headers = getAdminAuthHeaders();
+    if (!headers['x-admin-token']) return { success: false };
+    const res = await fetch('/api/admin/phonebook', { headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) return { success: false };
+    return {
+      success: true,
+      contacts: Array.isArray(data.contacts) ? data.contacts : [],
+      recentCalls: Array.isArray(data.recentCalls) ? data.recentCalls : []
+    };
+  } catch {
+    return { success: false };
+  }
+}
+
+export async function saveAdminPhoneBookContactsOnServer(
+  contacts: { name: string; phone: string; role?: string; location?: string; sourceLabel?: string }[]
+): Promise<{ success: boolean; contacts?: any[]; addedCount?: number }> {
+  try {
+    const headers = getAdminAuthHeaders();
+    if (!headers['x-admin-token'] || !contacts.length) return { success: false };
+    const res = await fetch('/api/admin/phonebook', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ contacts })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) return { success: false };
+    return {
+      success: true,
+      contacts: Array.isArray(data.contacts) ? data.contacts : undefined,
+      addedCount: data.addedCount
+    };
+  } catch {
+    return { success: false };
+  }
+}
+
+export async function recordAdminRecentCallOnServer(entry: {
+  name: string;
+  phone: string;
+  role?: string;
+  location?: string;
+  sourceLabel?: string;
+}): Promise<void> {
+  try {
+    const headers = getAdminAuthHeaders();
+    if (!headers['x-admin-token']) return;
+    await fetch('/api/admin/phonebook/recent', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(entry)
+    });
+  } catch {}
+}
+
+export async function deleteAdminPhoneBookContactOnServer(id: string): Promise<void> {
+  try {
+    const headers = getAdminAuthHeaders();
+    if (!headers['x-admin-token']) return;
+    await fetch(`/api/admin/phonebook/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers
+    });
+  } catch {}
+}
+
 
 

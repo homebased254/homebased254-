@@ -1,19 +1,16 @@
 /**
  * MEDIA STORAGE ENGINE
- * Efficient, serverless-friendly storage pipeline:
- * 1. Persistent In-Memory & Local /tmp Asset Store
- * 2. Instant Base64 Data URL or /api/media/file/:id Streaming
- * 
- * Guarantees zero local disk write crashes on Vercel's read-only serverless environment.
- * Requires ZERO external blob credentials or tokens.
+ * Efficient, serverless-friendly storage pipeline backed by Neon PostgreSQL `media_files`,
+ * in-memory runtime cache, and base64 Data URL fallback.
  */
 
+import { neon } from '@neondatabase/serverless';
 import { cloudStore } from './cloudStore.ts';
 
 export interface UploadResult {
   success: boolean;
   url: string;
-  provider: 'local_state' | 'data_cdn';
+  provider: 'neon_media' | 'local_state' | 'data_cdn';
   filename: string;
   sizeBytes: number;
   mimeType: string;
@@ -24,7 +21,17 @@ export interface UploadResult {
 // In-memory runtime cache for media stream acceleration
 const memoryMediaCache = new Map<string, { buffer: Buffer; mimeType: string; filename: string }>();
 
-export function getCachedMediaFile(fileId: string): { buffer: Buffer; mimeType: string; filename: string } | null {
+function getNeonUrl(): string | null {
+  const url = process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.NEON_DATABASE_URL;
+  if (url && typeof url === 'string' && (url.startsWith('postgres://') || url.startsWith('postgresql://'))) {
+    return url;
+  }
+  return null;
+}
+
+export async function getCachedMediaFile(
+  fileId: string
+): Promise<{ buffer: Buffer; mimeType: string; filename: string } | null> {
   // 1. Check in-memory fast cache
   const inMem = memoryMediaCache.get(fileId);
   if (inMem) return inMem;
@@ -42,12 +49,42 @@ export function getCachedMediaFile(fileId: string): { buffer: Buffer; mimeType: 
     return { buffer, mimeType: asset.mimeType, filename: asset.filename };
   }
 
+  // 3. Query Neon PostgreSQL `media_files` table (stores existing & incoming technician/site photos)
+  const neonUrl = getNeonUrl();
+  if (neonUrl) {
+    try {
+      const sql = neon(neonUrl);
+      const rows = await sql`
+        SELECT file_name, mime_type, data_bytes
+        FROM media_files
+        WHERE id = ${fileId}
+        LIMIT 1
+      `;
+      if (Array.isArray(rows) && rows.length > 0 && rows[0].data_bytes) {
+        const rawBytes = rows[0].data_bytes;
+        const buffer = Buffer.isBuffer(rawBytes)
+          ? rawBytes
+          : rawBytes instanceof Uint8Array
+            ? Buffer.from(rawBytes)
+            : typeof rawBytes === 'string' && rawBytes.startsWith('\\x')
+              ? Buffer.from(rawBytes.slice(2), 'hex')
+              : Buffer.from(String(rawBytes), 'base64');
+        const mimeType = String(rows[0].mime_type || 'application/octet-stream');
+        const filename = String(rows[0].file_name || fileId);
+        const result = { buffer, mimeType, filename };
+        memoryMediaCache.set(fileId, result);
+        return result;
+      }
+    } catch (err: any) {
+      console.warn('Neon media_files lookup notice:', err?.message || err);
+    }
+  }
+
   return null;
 }
 
 /**
- * Uploads media (photos / videos) to storage without third-party services.
- * Stores in memory and persistent state safely.
+ * Uploads media (photos / videos) to storage, persisting binary into Neon `media_files` when available.
  */
 export async function uploadMediaToCloudStorage(
   dataUrl: string,
@@ -71,8 +108,8 @@ export async function uploadMediaToCloudStorage(
   else if (mimeType.includes('gif')) ext = 'gif';
 
   const cleanName = (filename || category || 'media').replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase();
-  const fileId = `${cleanName}_${Date.now()}`;
-  const finalFileName = `${fileId}.${ext}`;
+  const fileId = `med_${Date.now()}_${cleanName}.${ext}`;
+  const finalFileName = `${cleanName}.${ext}`;
 
   // Cache in memory for instant high-speed streaming
   memoryMediaCache.set(fileId, {
@@ -81,28 +118,47 @@ export async function uploadMediaToCloudStorage(
     filename: finalFileName
   });
 
-  const cloudState = cloudStore.getCachedState();
-  if (cloudState) {
-    if (!cloudState.mediaAssets) cloudState.mediaAssets = {};
-    cloudState.mediaAssets[fileId] = {
-      bufferBase64: base64Data,
-      mimeType,
-      filename: finalFileName,
-      createdAt: Date.now()
-    };
-    cloudStore.saveState(cloudState).catch(() => {});
+  // Persist to Neon `media_files` table when DATABASE_URL is connected
+  let savedToNeon = false;
+  const neonUrl = getNeonUrl();
+  if (neonUrl) {
+    try {
+      const sql = neon(neonUrl);
+      await sql`
+        INSERT INTO media_files (id, file_name, mime_type, file_size_bytes, data_bytes, uploaded_by, user_role, metadata)
+        VALUES (${fileId}, ${finalFileName}, ${mimeType}, ${buffer.length}, ${buffer}, ${category || 'upload'}, 'user', ${JSON.stringify({ category: category || 'general' })}::jsonb)
+        ON CONFLICT (id) DO NOTHING
+      `;
+      savedToNeon = true;
+    } catch (err: any) {
+      console.warn('Neon media_files insert notice:', err?.message || err);
+    }
   }
 
-  // If the image is reasonably sized (<1.5MB), return base64 Data URL so it loads immediately on every device without round-trips!
-  const isDataUrlPreferred = buffer.length <= 1500000;
+  if (!savedToNeon) {
+    const cloudState = cloudStore.getCachedState();
+    if (cloudState) {
+      if (!cloudState.mediaAssets) cloudState.mediaAssets = {};
+      cloudState.mediaAssets[fileId] = {
+        bufferBase64: base64Data,
+        mimeType,
+        filename: finalFileName,
+        createdAt: Date.now()
+      };
+      cloudStore.saveState(cloudState).catch(() => {});
+    }
+  }
+
+  const isDataUrlPreferred = !savedToNeon && buffer.length <= 1500000;
   const publicUrl = isDataUrlPreferred ? dataUrl : `/api/media/file/${fileId}`;
 
   return {
     success: true,
     url: publicUrl,
-    provider: isDataUrlPreferred ? 'data_cdn' : 'local_state',
+    provider: savedToNeon ? 'neon_media' : (isDataUrlPreferred ? 'data_cdn' : 'local_state'),
     filename: finalFileName,
     sizeBytes: buffer.length,
-    mimeType
+    mimeType,
+    publicId: fileId
   };
 }

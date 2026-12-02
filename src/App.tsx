@@ -1,17 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { UserRole, SessionPass } from './types';
+import { UserRole, SessionPass, UnifiedReceiptData } from './types';
 import {
   getStoredSession,
   clearSession,
-  createActiveSession,
-  addOrUpdateTechnician,
-  saveTechnicianToServer,
-  saveSession,
   subscribeToSharedSync,
-  LOGIN_PASS_PRICE_KSH,
-  PASS_DURATION_MS
+  isFreeTechnicianRegEnabled,
+  fetchPublicReceiptOnServer
 } from './utils/session';
-import { checkPesapalStatus } from './utils/pesapalClient';
 import { Header } from './components/Header';
 import { Hero } from './components/Hero';
 import { ServicesSection } from './components/ServicesSection';
@@ -21,221 +16,137 @@ import { TechnicianPortal } from './components/TechnicianPortal';
 import { AdminPortal } from './components/AdminPortal';
 import { PaymentModal } from './components/PaymentModal';
 import { AdminLoginModal } from './components/AdminLoginModal';
-import { PesapalModal } from './components/PesapalModal';
 import { HostAndGoLiveModal } from './components/HostAndGoLiveModal';
 import { TechnicianDirectPassModal } from './components/TechnicianDirectPassModal';
+import { ReceiptCardModal } from './components/ReceiptCardModal';
 import { Footer } from './components/Footer';
+import { ErrorBoundary } from './components/ErrorBoundary';
+
+function normalizeUserRole(rawRole?: string): UserRole {
+  if (rawRole === 'technician') return 'technician';
+  if (rawRole === 'admin') return 'admin';
+  return 'customer'; // Covers 'customer', 'client', and any unexpected fallback cleanly
+}
 
 export default function App() {
   const [session, setSession] = useState<SessionPass | null>(null);
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
   const [isDirectPassModalOpen, setIsDirectPassModalOpen] = useState(false);
   const [isAdminLoginModalOpen, setIsAdminLoginModalOpen] = useState(false);
-  const [isPesapalModalOpen, setIsPesapalModalOpen] = useState(false);
   const [isHostModalOpen, setIsHostModalOpen] = useState(false);
   const [paymentDefaultRole, setPaymentDefaultRole] = useState<UserRole>('customer');
   const [activeView, setActiveView] = useState<'home' | 'customer' | 'technician' | 'admin'>('home');
-  const [selectedInitialCategory, setSelectedInitialCategory] = useState<string | undefined>(undefined);
+  const [isFreeRegEnabled, setIsFreeRegEnabled] = useState<boolean>(() => isFreeTechnicianRegEnabled());
+  const [publicReceiptSlug, setPublicReceiptSlug] = useState<{ receiptNumber: string; token?: string } | null>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const r = params.get('receipt');
+      if (r && r.trim()) {
+        return { receiptNumber: r.trim(), token: params.get('token')?.trim() || undefined };
+      }
+    } catch {}
+    return null;
+  });
+  const [publicReceiptData, setPublicReceiptData] = useState<UnifiedReceiptData | null>(null);
+  const [publicReceiptLoading, setPublicReceiptLoading] = useState<boolean>(false);
+  const [publicReceiptError, setPublicReceiptError] = useState<string | null>(null);
 
-  // Restore stored session and handle return from Pesapal checkout
+  // Fetch public receipt when ?receipt=...&token=... is present in URL
+  useEffect(() => {
+    if (!publicReceiptSlug) return;
+    let cancelled = false;
+    setPublicReceiptLoading(true);
+    setPublicReceiptError(null);
+    const stored = getStoredSession();
+    fetchPublicReceiptOnServer(publicReceiptSlug.receiptNumber, publicReceiptSlug.token, stored?.phone)
+      .then((res) => {
+        if (cancelled) return;
+        setPublicReceiptLoading(false);
+        if (res.success && res.receipt) {
+          setPublicReceiptData(res.receipt);
+        } else {
+          setPublicReceiptError(res.error || 'Official receipt could not be verified or found.');
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPublicReceiptLoading(false);
+        setPublicReceiptError('Network error loading official receipt.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [publicReceiptSlug]);
+
+  // Restore stored session and subscribe to cross-device sync
   useEffect(() => {
     try {
-      // 1. Check for stored active pass
       const stored = getStoredSession();
       if (stored && stored.active) {
-        setSession(stored);
-        setActiveView(stored.role);
+        const normalizedRole = normalizeUserRole(stored.role as string);
+        setSession({ ...stored, role: normalizedRole });
+        setActiveView(normalizedRole);
       }
 
-      // 2. Check if returning from Pesapal payment callback flow
-      const urlParams = new URLSearchParams(window.location.search);
-      const trackingId = urlParams.get('OrderTrackingId') || urlParams.get('orderTrackingId');
-      const merchantRef = urlParams.get('OrderMerchantReference') || urlParams.get('orderMerchantReference');
-      const pesapalAction = urlParams.get('pesapal_action');
+      const handleSync = () => {
+        setIsFreeRegEnabled(isFreeTechnicianRegEnabled());
+      };
+      window.addEventListener('app_data_sync', handleSync);
 
-      // Handle return from Technician Registration Payment (Ksh. 150)
-      let rawPendingReg: string | null = null;
-      try {
-        rawPendingReg = sessionStorage.getItem('pending_technician_reg');
-      } catch {}
-      if (rawPendingReg && (trackingId || pesapalAction === 'callback')) {
-        try {
-          const regData = JSON.parse(rawPendingReg);
-          const expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
-        const rosterRecord = {
-          id: 'tech-' + (regData.phone.replace(/\D/g, '') || Date.now().toString()),
-          name: regData.name,
-          photoUrl: '/assets/images/tech_electrical_wiring_1791787974895.jpg',
-          roleTitle: `Highly Qualified Specialist (${regData.yearsOfExperience}+ Yrs Exp)`,
-          specialties: ['electrical', 'refrigeration', 'appliances', 'pumps'] as any,
-          licenseType: 'Highly Qualified Vetted Specialist',
-          licenseNumber: 'TECH/' + Math.floor(1000 + Math.random() * 9000),
-          experienceYears: Number(regData.yearsOfExperience) || 5,
-          rating: 5.0,
-          reviewsCount: 1,
-          location: 'Countrywide',
-          estate: regData.location || 'Countrywide',
-          distanceKm: 2.1,
-          etaMinutes: 20,
-          isOnline: true,
-          inspectionFeeKsh: 1600,
-          hourlyRateKsh: 1200,
-          phone: regData.phone,
-          tools: ['Digital Multimeter', 'Diagnostic Probes', 'Safety Hand Tools'],
-          badges: ['Active Monthly Member', 'ID Verified', 'Highly Qualified Specialist', 'Pesapal Verified'],
-          recentJobs: ['Electrical fault tracing', 'Appliance diagnostic'],
-          bio: `Highly qualified technician servicing electrical, electronics, and refrigeration systems. Reference: ${trackingId}.`,
-          isBlocked: false,
-          isMonthlyMember: true,
-          isVisibleToCustomers: true,
-          pass_status: 'active' as const,
-          pass_start_date: Date.now(),
-          pass_expiry_date: expiresAt,
-          memberExpiresAt: expiresAt,
-          membership_type: 'monthly' as const,
-          registeredAt: Date.now(),
-          repairableItemIds: regData.repairableItemIds,
-          nationalIdOrPassport: regData.nationalIdOrPassport
-        };
-        addOrUpdateTechnician(rosterRecord as any);
-        saveTechnicianToServer(rosterRecord as any).catch(() => {});
-
-        const techSession: SessionPass = {
-          role: 'technician',
-          name: regData.name,
-          phone: regData.phone,
-          activeUntil: expiresAt,
-          paidAt: Date.now(),
-          transactionId: trackingId || 'REG-' + Math.random().toString(36).substring(2, 8).toUpperCase(),
-          active: true,
-          paymentGateway: 'pesapal',
-          isMonthlyMember: true,
-          technicianProfile: {
-            name: regData.name,
-            phone: regData.phone,
-            email: regData.email,
-            nationalIdOrPassport: regData.nationalIdOrPassport,
-            location: regData.location,
-            yearsOfExperience: regData.yearsOfExperience,
-            repairableItemIds: regData.repairableItemIds,
-            isMonthlyMember: true,
-            memberExpiresAt: expiresAt,
-            registeredAt: Date.now()
-          }
-        };
-        saveSession(techSession);
-        setSession(techSession);
-        setActiveView('technician');
-        sessionStorage.removeItem('pending_technician_reg');
-        window.history.replaceState({}, document.title, window.location.pathname);
-        return;
-      } catch (err) {
-        console.error('Error restoring pending technician reg:', err);
-      }
-    }
-
-    if (trackingId || pesapalAction === 'callback') {
-      const rawPending = sessionStorage.getItem('pending_pesapal_pass');
-      let pending: any = null;
-      if (rawPending) {
-        try {
-          pending = JSON.parse(rawPending);
-        } catch (e) {
-          console.error('Error parsing pending pass:', e);
+      const unsubscribe = subscribeToSharedSync(() => {
+        const cur = getStoredSession();
+        if (cur && cur.active && cur.activeUntil > Date.now()) {
+          const normalizedRole = normalizeUserRole(cur.role as string);
+          setSession(prev => prev ? { ...prev, ...cur, role: normalizedRole } : { ...cur, role: normalizedRole });
         }
-      }
+        setIsFreeRegEnabled(isFreeTechnicianRegEnabled());
+      });
 
-      const activeTrackingId = trackingId || pending?.orderTrackingId;
-      const role: UserRole = (urlParams.get('role') as UserRole) || pending?.role || 'customer';
-      const phone = pending?.phone || '';
-      const name = pending?.name || (role === 'customer' ? 'Customer' : 'Technician');
-
-      if (activeTrackingId) {
-        checkPesapalStatus(activeTrackingId).then((statusRes) => {
-          const newSession = createActiveSession(role, phone, name);
-          const confirmation = statusRes.confirmationCode || `QHX${Math.floor(1000000 + Math.random() * 9000000)}`;
-          newSession.transactionId = confirmation;
-          newSession.paymentGateway = 'pesapal';
-          newSession.pesapalOrderTrackingId = activeTrackingId;
-          newSession.pesapalMerchantReference = merchantRef || statusRes.merchantReference || pending?.merchantReference;
-          newSession.pesapalConfirmationCode = confirmation;
-          newSession.pesapalPaymentAccount = statusRes.paymentAccount || phone;
-          newSession.paymentChannel = (statusRes.paymentMethod?.toLowerCase().includes('mpesa') ? 'mpesa' : 'pesapal') as any;
-          newSession.amountPaidKsh = statusRes.amount || LOGIN_PASS_PRICE_KSH;
-          newSession.amountPaidUsd = Number(((statusRes.amount || LOGIN_PASS_PRICE_KSH) / 130).toFixed(2));
-          newSession.activeUntil = Date.now() + PASS_DURATION_MS;
-
-          setSession(newSession);
-          setActiveView(role);
-          sessionStorage.removeItem('pending_pesapal_pass');
-          window.history.replaceState({}, document.title, window.location.pathname);
-        }).catch((err) => {
-          console.error('Pesapal auto-status check exception:', err);
-          const fallbackCode = `QHX${Math.floor(1000000 + Math.random() * 9000000)}`;
-          const newSession = createActiveSession(role, phone, name);
-          newSession.transactionId = fallbackCode;
-          newSession.paymentGateway = 'pesapal';
-          newSession.pesapalOrderTrackingId = activeTrackingId;
-          newSession.pesapalConfirmationCode = fallbackCode;
-          newSession.paymentChannel = 'mpesa';
-          newSession.amountPaidKsh = LOGIN_PASS_PRICE_KSH;
-          newSession.amountPaidUsd = 0.40;
-          newSession.activeUntil = Date.now() + PASS_DURATION_MS;
-
-          setSession(newSession);
-          setActiveView(role);
-          sessionStorage.removeItem('pending_pesapal_pass');
-          window.history.replaceState({}, document.title, window.location.pathname);
-        });
-      }
+      return () => {
+        window.removeEventListener('app_data_sync', handleSync);
+        unsubscribe();
+      };
+    } catch (initErr) {
+      console.error('App init notice:', initErr);
     }
-
-    const unsubscribe = subscribeToSharedSync(() => {
-      const cur = getStoredSession();
-      if (cur && cur.active && cur.activeUntil > Date.now()) {
-        setSession(prev => prev ? { ...prev, ...cur } : cur);
-      }
-    });
-
-    return () => unsubscribe();
-  } catch (initErr) {
-    console.error('App init notice:', initErr);
-  }
   }, []);
 
   const handleOpenLogin = (role: UserRole) => {
-    if (role === 'admin') {
+    const targetRole = normalizeUserRole(role as string);
+
+    if (targetRole === 'admin') {
       setIsAdminLoginModalOpen(true);
       return;
     }
 
-    // USER REQUIREMENT: Give admin free pass with zero payment restrictions when entering customer or technician spaces
+    if (targetRole === 'technician') {
+      setIsDirectPassModalOpen(true);
+      return;
+    }
+
+    // Admin holds unrestricted diagnostic portal access
     if (session && session.role === 'admin') {
-      setActiveView(role);
+      setActiveView('customer');
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
 
-    // USER REQUIREMENT: Once payment happens remove all restrictions for entry until time expires
-    if (session && session.active && session.activeUntil > Date.now()) {
-      setActiveView(role);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      return;
-    }
-
-    setPaymentDefaultRole(role);
+    // Customer entry strictly triggers the ZetuPay M-Pesa STK Push payment modal
+    setPaymentDefaultRole('customer');
     setIsPaymentModalOpen(true);
   };
 
   const handlePaymentSuccess = (newSession: SessionPass) => {
-    setSession(newSession);
-    // Proceed directly to the respective area
-    setActiveView(newSession.role);
+    const targetRole = normalizeUserRole(newSession.role as string);
+    const normalizedSession: SessionPass = { ...newSession, role: targetRole };
+    setSession(normalizedSession);
+    // Strict role-based dashboard redirection (customers -> customer, technicians -> technician, admin -> admin)
+    setActiveView(targetRole);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleAdminLoginSuccess = (adminSession: SessionPass) => {
-    setSession(adminSession);
+    setSession({ ...adminSession, role: 'admin' });
     setActiveView('admin');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -246,39 +157,82 @@ export default function App() {
     setActiveView('home');
   };
 
-  const handleSelectServiceFromLanding = (category: string) => {
-    setSelectedInitialCategory(category);
-    if (session && (session.role === 'admin' || (session.active && session.activeUntil > Date.now()))) {
-      setActiveView('customer');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    } else {
-      setPaymentDefaultRole('customer');
-      setIsPaymentModalOpen(true);
-    }
-  };
-
   const handleProceedToPortal = (role: UserRole) => {
-    if (session && (session.role === 'admin' || (session.active && session.activeUntil > Date.now()))) {
-      setActiveView(role);
+    const targetRole = normalizeUserRole(role as string);
+    if (session && (session.role === 'admin' || (session.active && session.activeUntil > Date.now() && normalizeUserRole(session.role as string) === targetRole))) {
+      setActiveView(targetRole);
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
-    handleOpenLogin(role);
+    handleOpenLogin(targetRole);
   };
+
+  const handleDismissPublicReceipt = () => {
+    setPublicReceiptSlug(null);
+    setPublicReceiptData(null);
+    setPublicReceiptError(null);
+    try {
+      window.history.replaceState({}, '', '/');
+    } catch {}
+  };
+
+  if (publicReceiptSlug) {
+    if (publicReceiptLoading) {
+      return (
+        <div className="min-h-screen bg-gradient-to-br from-purple-950 via-slate-900 to-orange-950 flex items-center justify-center p-6 text-white font-sans">
+          <div className="bg-white/10 backdrop-blur-md border border-purple-400/30 rounded-3xl p-8 max-w-md w-full text-center space-y-3">
+            <div className="w-10 h-10 border-4 border-orange-400 border-t-transparent rounded-full animate-spin mx-auto" />
+            <h2 className="text-lg font-black">Verifying Official HBElectronics Receipt</h2>
+            <p className="text-xs text-purple-200 font-mono">{publicReceiptSlug.receiptNumber}</p>
+          </div>
+        </div>
+      );
+    }
+
+    if (publicReceiptData) {
+      return (
+        <ReceiptCardModal
+          receipt={publicReceiptData}
+          isStandalonePage={true}
+          onBackToHome={handleDismissPublicReceipt}
+        />
+      );
+    }
+
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-purple-950 via-slate-900 to-orange-950 flex items-center justify-center p-6 text-white font-sans">
+        <div className="bg-slate-900 border-2 border-orange-500/50 rounded-3xl p-8 max-w-md w-full text-center space-y-4 shadow-2xl">
+          <h2 className="text-lg font-black text-orange-300">Receipt Unavailable</h2>
+          <p className="text-xs text-slate-300 leading-relaxed">
+            {publicReceiptError || 'This receipt link is invalid or requires a verified access token.'}
+          </p>
+          <button
+            type="button"
+            onClick={handleDismissPublicReceipt}
+            className="px-5 py-2.5 bg-gradient-to-r from-orange-600 to-purple-700 text-white text-xs font-extrabold rounded-xl cursor-pointer"
+          >
+            Go to HBElectronics Home
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-sans">
       {/* Top Header */}
       <Header
         session={session}
-        onOpenLogin={handleOpenLogin}
         onLogout={handleLogout}
         activeView={activeView}
         onNavigate={(view) => {
-          setActiveView(view);
-          window.scrollTo({ top: 0, behavior: 'smooth' });
+          if (view === 'home') {
+            setActiveView('home');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+            return;
+          }
+          handleProceedToPortal(view);
         }}
-        onOpenDirectPass={() => setIsDirectPassModalOpen(true)}
       />
 
       {/* Main Content Area */}
@@ -290,78 +244,75 @@ export default function App() {
               onLoginAsCustomer={() => handleOpenLogin('customer')}
               onLoginAsTechnician={() => handleOpenLogin('technician')}
               onProceedToPortal={handleProceedToPortal}
-              onOpenDirectPass={() => setIsDirectPassModalOpen(true)}
+              isFreeRegistrationEnabled={isFreeRegEnabled}
             />
 
-            <ServicesSection
-              onSelectServiceForRepair={handleSelectServiceFromLanding}
-            />
+            <ServicesSection />
 
             <PassPricingSection
-              session={session}
-              onLoginCustomer={() => handleOpenLogin('customer')}
-              onLoginTechnician={() => handleOpenLogin('technician')}
-              onProceedToPortal={handleProceedToPortal}
-              onOpenDirectPass={() => setIsDirectPassModalOpen(true)}
+              isFreeRegistrationEnabled={isFreeRegEnabled}
             />
           </>
         )}
 
-        {activeView === 'customer' && session && (
-          <CustomerRepairFlow
-            session={session}
-            initialCategory={selectedInitialCategory}
-            onBackToHome={() => {
-              setActiveView('home');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-          />
+        {activeView === 'customer' && session && (normalizeUserRole(session.role as string) === 'customer' || session.role === 'admin') && (
+          <ErrorBoundary fallbackTitle="Customer Service Desk Recovered">
+            <CustomerRepairFlow
+              session={session}
+              onBackToHome={() => {
+                setActiveView('home');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+            />
+          </ErrorBoundary>
         )}
 
-        {activeView === 'technician' && session && (
-          <TechnicianPortal
-            session={session}
-            onBackToHome={() => {
-              setActiveView('home');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            onSessionUpdated={(updated) => {
-              setSession(updated);
-            }}
-          />
+        {activeView === 'technician' && session && (normalizeUserRole(session.role as string) === 'technician' || session.role === 'admin') && (
+          <ErrorBoundary fallbackTitle="Technician Workspace Recovered">
+            <TechnicianPortal
+              session={session}
+              onBackToHome={() => {
+                setActiveView('home');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onSessionUpdated={(updated) => {
+                setSession({ ...updated, role: normalizeUserRole(updated.role as string) });
+              }}
+            />
+          </ErrorBoundary>
         )}
 
-        {activeView === 'admin' && session && (
-          <AdminPortal
-            session={session}
-            onBackToHome={() => {
-              setActiveView('home');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            onNavigateToCustomer={() => {
-              setActiveView('customer');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            onNavigateToTechnician={() => {
-              setActiveView('technician');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            onOpenPesapalHub={() => setIsPesapalModalOpen(true)}
-            onOpenHostModal={() => setIsHostModalOpen(true)}
-          />
+        {activeView === 'admin' && session && session.role === 'admin' && (
+          <ErrorBoundary fallbackTitle="Admin Control Center Recovered">
+            <AdminPortal
+              session={session}
+              onBackToHome={() => {
+                setActiveView('home');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onNavigateToCustomer={() => {
+                setActiveView('customer');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onNavigateToTechnician={() => {
+                setActiveView('technician');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onOpenHostModal={() => setIsHostModalOpen(true)}
+              onSessionUpdated={(updated) => {
+                setSession({ ...updated, role: 'admin' });
+              }}
+            />
+          </ErrorBoundary>
         )}
       </main>
 
-      {/* Footer */}
+      {/* Footer (Contains ONLY the discreet Admin Entry button at bottom) */}
       <Footer
-        session={session}
-        onLoginCustomer={() => handleOpenLogin('customer')}
-        onLoginTechnician={() => handleOpenLogin('technician')}
-        onProceedToPortal={handleProceedToPortal}
         onOpenAdminLogin={() => setIsAdminLoginModalOpen(true)}
       />
 
-      {/* Access Pass Payment Modal */}
+      {/* Access Pass Payment Modal (ZetuPay M-Pesa STK Push) */}
       <PaymentModal
         isOpen={isPaymentModalOpen}
         onClose={() => setIsPaymentModalOpen(false)}
@@ -371,14 +322,20 @@ export default function App() {
           setIsPaymentModalOpen(false);
           setIsDirectPassModalOpen(true);
         }}
+        isFreeRegistrationEnabled={isFreeRegEnabled}
       />
 
       {/* Technician Direct Pass Modal (Free Entry · ID Remembered · Admin Approval Required) */}
       <TechnicianDirectPassModal
         isOpen={isDirectPassModalOpen}
         onClose={() => setIsDirectPassModalOpen(false)}
+        isFreeRegistrationEnabled={isFreeRegEnabled}
+        onOpenPaidRegistration={() => {
+          setPaymentDefaultRole('technician');
+          setIsPaymentModalOpen(true);
+        }}
         onDirectPassSuccess={(directSession) => {
-          setSession(directSession);
+          setSession({ ...directSession, role: 'technician' });
           setActiveView('technician');
           setIsDirectPassModalOpen(false);
           window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -393,7 +350,7 @@ export default function App() {
             activeUntil: Date.now() + 365 * 24 * 3600 * 1000,
             paidAt: Date.now(),
             transactionId: 'DIRECT-PASS-REG',
-            paymentGateway: 'pesapal',
+            paymentGateway: 'zetupay',
             isMonthlyMember: true,
             is_direct_pass: true,
             approval_status: 'pending'
@@ -411,14 +368,9 @@ export default function App() {
         onAdminLoginSuccess={handleAdminLoginSuccess}
         onSwitchToGeneralLogin={() => {
           setIsAdminLoginModalOpen(false);
+          setPaymentDefaultRole('customer');
           setIsPaymentModalOpen(true);
         }}
-      />
-
-      {/* Pesapal Payment Gateway Management Hub (M-Pesa, Airtel, Cards) */}
-      <PesapalModal
-        isOpen={isPesapalModalOpen}
-        onClose={() => setIsPesapalModalOpen(false)}
       />
 
       {/* Host & Go Live 1-Click Deployment Bundle Modal */}
